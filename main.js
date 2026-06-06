@@ -8,6 +8,10 @@ const { spawn } = require('child_process');
 const { autoUpdater } = require('electron-updater');
 
 const CURRENT_VERSION = `v${require('./package.json').version}`;
+const DEFAULT_SERVER_URL = 'https://shogistack-server.onrender.com';
+const ENGINE_MODE_ALWAYS = 'always';
+const ENGINE_MODE_ON_DEMAND = 'onDemand';
+const ENGINE_IDLE_SHUTDOWN_DELAY_MS = 3000;
 const UPDATE_CHECK_INITIAL_DELAY_MS = 5 * 1000;
 const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
@@ -27,6 +31,31 @@ function getConnectorIdentity() {
     deviceName: sanitizeDeviceMeta(os.hostname(), 'Windows PC', 64),
     platform: sanitizeDeviceMeta(`${os.type()} ${os.arch()}`, 'Windows', 32),
     version: CURRENT_VERSION,
+  };
+}
+
+function getEngineMode(config) {
+  return config?.engineMode === ENGINE_MODE_ON_DEMAND ? ENGINE_MODE_ON_DEMAND : ENGINE_MODE_ALWAYS;
+}
+
+function normalizeConfig(config) {
+  return {
+    ...config,
+    serverUrl: config?.serverUrl || DEFAULT_SERVER_URL,
+    engineMode: getEngineMode(config),
+    engineOptions: { ...(config?.engineOptions || {}) },
+  };
+}
+
+function isOnDemandEngineMode(config = currentConfig) {
+  return getEngineMode(config) === ENGINE_MODE_ON_DEMAND;
+}
+
+function buildStatus(connected = !!socket?.connected, engineRunning = !!engineProcess) {
+  return {
+    connected,
+    engineRunning,
+    engineMode: getEngineMode(currentConfig),
   };
 }
 
@@ -68,7 +97,7 @@ function loadConfig() {
 }
 
 function saveConfig(config) {
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(normalizeConfig(config), null, 2));
 }
 
 // --- ログ送信 ---
@@ -103,6 +132,7 @@ let isChangingOptionTimer = null;
 let lastSfen = null;
 let lastTurn = null;
 let currentConfig = null;
+let engineIdleShutdownTimer = null;
 
 // ★エンジン自動再起動（クラッシュ時）: 1分間に最大3回まで
 const ENGINE_RESTART_LIMIT = 3;
@@ -141,39 +171,175 @@ function setChangingOption(value) {
   }
 }
 
+function emitEngineSettings() {
+  if (currentConfig?.engineOptions && socket?.connected) {
+    socket.emit('connector_engine_settings', {
+      Threads: currentConfig.engineOptions.Threads,
+      MultiPV: currentConfig.engineOptions.MultiPV,
+    });
+  }
+}
+
+function clearEngineIdleShutdown() {
+  if (engineIdleShutdownTimer) {
+    clearTimeout(engineIdleShutdownTimer);
+    engineIdleShutdownTimer = null;
+  }
+}
+
+function scheduleEngineIdleShutdown() {
+  if (!isOnDemandEngineMode(currentConfig) || !engineProcess) return;
+  clearEngineIdleShutdown();
+  engineIdleShutdownTimer = setTimeout(async () => {
+    engineIdleShutdownTimer = null;
+    if (!isOnDemandEngineMode(currentConfig) || isAnalyzing || isChangingOption || !engineProcess) return;
+    log('省メモリモード: エンジンを停止してメモリを解放します');
+    await killEngineProcess();
+    sendStatus(buildStatus(!!socket?.connected, false));
+  }, ENGINE_IDLE_SHUTDOWN_DELAY_MS);
+}
+
+function normalizePathForCompare(value) {
+  return String(value || '').replace(/\\/g, '/');
+}
+
+function stableEngineOptions(options) {
+  return JSON.stringify(
+    Object.entries(options || {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, value]) => [key, String(value)])
+  );
+}
+
+function hasConnectionConfigChanged(prevConfig, nextConfig) {
+  if (!prevConfig) return false;
+  return (
+    String(prevConfig.serverUrl || DEFAULT_SERVER_URL) !== String(nextConfig.serverUrl || DEFAULT_SERVER_URL) ||
+    String(prevConfig.apiKey || '') !== String(nextConfig.apiKey || '')
+  );
+}
+
+function hasEngineConfigChanged(prevConfig, nextConfig) {
+  if (!prevConfig) return true;
+  return (
+    normalizePathForCompare(prevConfig.enginePath) !== normalizePathForCompare(nextConfig.enginePath) ||
+    stableEngineOptions(prevConfig.engineOptions) !== stableEngineOptions(nextConfig.engineOptions)
+  );
+}
+
+async function restartEngineWithConfig(config, reason) {
+  const wasAnalyzing = isAnalyzing;
+  const resumeSfen = lastSfen;
+  const resumeTurn = lastTurn;
+  if (reason) log(reason);
+  isAnalyzing = false;
+  const started = await startEngine(config);
+  if (started && wasAnalyzing && resumeSfen) {
+    lastSfen = resumeSfen;
+    lastTurn = resumeTurn;
+    isAnalyzing = true;
+    log('解析を再開します');
+    safeWrite(`position sfen ${sanitizeUSI(resumeSfen)}\n`);
+    safeWrite('go infinite\n');
+  }
+  return started;
+}
+
+async function applyConfigUpdate(nextConfig, prevConfig) {
+  currentConfig = nextConfig;
+
+  if (!socket) {
+    return { applied: false, reason: 'not_connected' };
+  }
+
+  if (hasConnectionConfigChanged(prevConfig, nextConfig)) {
+    log('接続設定の変更を反映します');
+    disconnectFromServer();
+    connectToServer(nextConfig);
+    return { applied: true, restartedSocket: true };
+  }
+
+  const engineConfigChanged = hasEngineConfigChanged(prevConfig, nextConfig);
+  const engineModeChanged = getEngineMode(prevConfig) !== getEngineMode(nextConfig);
+
+  if (engineConfigChanged) {
+    if (isOnDemandEngineMode(nextConfig) && !isAnalyzing) {
+      if (engineProcess) {
+        log('設定を保存しました。省メモリモードのため、次回解析時に新しいエンジン設定で起動します');
+        await killEngineProcess();
+        sendStatus(buildStatus(!!socket?.connected, false));
+      } else {
+        log('設定を保存しました。次回解析時に新しいエンジン設定で起動します');
+      }
+      emitEngineSettings();
+      return { applied: true, deferredEngineStart: true };
+    }
+
+    await restartEngineWithConfig(nextConfig, '設定変更を反映するためエンジンを再起動します');
+    emitEngineSettings();
+    return { applied: true, restartedEngine: true };
+  }
+
+  if (engineModeChanged) {
+    if (isOnDemandEngineMode(nextConfig)) {
+      log('省メモリモードを有効にしました');
+      scheduleEngineIdleShutdown();
+    } else {
+      log('常駐モードを有効にしました');
+      clearEngineIdleShutdown();
+      if (socket?.connected && !engineProcess) {
+        await startEngine(nextConfig);
+      }
+    }
+    emitEngineSettings();
+    sendStatus(buildStatus(!!socket?.connected, !!engineProcess));
+    return { applied: true, engineModeChanged: true };
+  }
+
+  log('設定を保存しました');
+  emitEngineSettings();
+  sendStatus(buildStatus(!!socket?.connected, !!engineProcess));
+  return { applied: true };
+}
+
 function connectToServer(config) {
-  currentConfig = config;
-  const serverUrl = config.serverUrl || 'https://shogistack-server.onrender.com';
+  const normalizedConfig = normalizeConfig(config);
+  currentConfig = normalizedConfig;
+  const serverUrl = normalizedConfig.serverUrl;
 
   if (socket) {
     socket.disconnect();
     socket = null;
   }
 
-  log(`サーバー(${serverUrl})に接続中...`);
-  sendStatus({ connected: false, engineRunning: false });
+  log('ShogiStack Cloudに接続中...');
+  sendStatus(buildStatus(false, !!engineProcess));
 
   socket = io(serverUrl, {
-    auth: { type: 'connector', token: config.apiKey, ...getConnectorIdentity() }
+    auth: { type: 'connector', token: normalizedConfig.apiKey, ...getConnectorIdentity() }
   });
 
   socket.on('connect', () => {
     log(`接続成功 (ID: ${socket.id})`);
     log(`[DIAG] エンジン状態: ${engineProcess ? 'running (PID: ' + engineProcess.pid + ')' : 'stopped'}`);
-    log(`[DIAG] 現在の設定: Threads=${config.engineOptions?.Threads || '未設定'}, MultiPV=${config.engineOptions?.MultiPV || '未設定'}`);
+    log(`[DIAG] 現在の設定: Threads=${normalizedConfig.engineOptions?.Threads || '未設定'}, MultiPV=${normalizedConfig.engineOptions?.MultiPV || '未設定'}, Mode=${getEngineMode(normalizedConfig)}`);
     socket.emit('connector_ready');
-    sendStatus({ connected: true, engineRunning: !!engineProcess });
-    startEngine(config);
+    sendStatus(buildStatus(true, !!engineProcess));
+    if (isOnDemandEngineMode(normalizedConfig)) {
+      log('省メモリモード: 解析開始時にエンジンを起動します');
+    } else {
+      startEngine(normalizedConfig);
+    }
   });
 
   socket.on('connect_error', (err) => {
     log(`[DIAG] 接続エラー: ${err.message} (type: ${err.type || 'unknown'})`);
-    sendStatus({ connected: false, engineRunning: false });
+    sendStatus(buildStatus(false, false));
   });
 
   socket.on('disconnect', (reason) => {
     log(`[DIAG] 切断 (reason: ${reason}, engineRunning: ${!!engineProcess})`);
-    sendStatus({ connected: false, engineRunning: !!engineProcess });
+    sendStatus(buildStatus(false, !!engineProcess));
     if (reason === 'io server disconnect') {
       log('[DIAG] サーバー側切断 → 手動再接続を試行');
       socket.connect();
@@ -194,25 +360,34 @@ function connectToServer(config) {
   // ★設定同期: ブラウザ接続時に現在のエンジン設定を返す
   socket.on('request_engine_settings', () => {
     log(`[DIAG] ブラウザから設定リクエスト受信 → Threads=${currentConfig?.engineOptions?.Threads}, MultiPV=${currentConfig?.engineOptions?.MultiPV}`);
-    if (currentConfig?.engineOptions && socket?.connected) {
-      socket.emit('connector_engine_settings', {
-        Threads: currentConfig.engineOptions.Threads,
-        MultiPV: currentConfig.engineOptions.MultiPV,
-      });
-    }
+    emitEngineSettings();
   });
 
   // --- 解析リクエスト ---
-  socket.on('request_analysis', (data) => {
+  socket.on('request_analysis', async (data) => {
     const { sfen, turn } = data;
     if (isChangingOption) {
       lastSfen = sfen;
       lastTurn = turn;
       return;
     }
-    if (!engineProcess || !sfen) return;
+    if (!sfen) return;
     lastSfen = sfen;
     lastTurn = turn;
+    clearEngineIdleShutdown();
+    const requestSfen = sfen;
+    const requestTurn = turn;
+    if (!engineProcess) {
+      if (isOnDemandEngineMode(currentConfig)) {
+        log('省メモリモード: 解析開始のためエンジンを起動します');
+      }
+      const started = await startEngine(currentConfig);
+      if (!started || !engineProcess) {
+        log('解析開始できません: エンジンが起動していません');
+        return;
+      }
+      if (lastSfen !== requestSfen || lastTurn !== requestTurn) return;
+    }
     isAnalyzing = true;
     log('解析開始...');
     safeWrite('stop\n');
@@ -221,12 +396,17 @@ function connectToServer(config) {
   });
 
   socket.on('stop_analysis', () => {
-    if (isChangingOption) { isAnalyzing = false; return; }
+    if (isChangingOption) {
+      isAnalyzing = false;
+      scheduleEngineIdleShutdown();
+      return;
+    }
     log('解析停止');
     isAnalyzing = false;
     safeWrite('stop\n');
     safeWrite('usinewgame\n');
     safeWrite('isready\n');
+    scheduleEngineIdleShutdown();
   });
 
   socket.on('reset_engine', async () => {
@@ -254,18 +434,27 @@ function connectToServer(config) {
   });
 
   socket.on('set_engine_option', async (data) => {
-    if (!engineProcess || isChangingOption) {
+    if (isChangingOption) {
       log(`[DIAG] set_engine_option 拒否 (engineProcess: ${!!engineProcess}, isChangingOption: ${isChangingOption})`);
       return;
     }
     const { name, value } = data;
-    const oldValue = config.engineOptions?.[name];
+    const activeConfig = currentConfig || normalizedConfig;
+    const oldValue = activeConfig.engineOptions?.[name];
     log(`[DIAG] オプション変更: ${name} = ${oldValue} → ${value} (ブラウザからの要求)`);
-    setChangingOption(true);
 
-    if (!config.engineOptions) config.engineOptions = {};
-    config.engineOptions[name] = value;
-    try { saveConfig(config); } catch (e) { log(`設定保存エラー: ${e.message}`); }
+    if (!activeConfig.engineOptions) activeConfig.engineOptions = {};
+    activeConfig.engineOptions[name] = value;
+    currentConfig = activeConfig;
+    try { saveConfig(activeConfig); } catch (e) { log(`設定保存エラー: ${e.message}`); }
+
+    if (!engineProcess) {
+      log('[DIAG] エンジン停止中のため、次回起動時にオプションを反映します');
+      emitEngineSettings();
+      return;
+    }
+
+    setChangingOption(true);
 
     try {
       const wasAnalyzing = isAnalyzing;
@@ -277,7 +466,7 @@ function connectToServer(config) {
       safeWrite('isready\n');
       await waitForReady(engineProcess);
       if (wasAnalyzing && lastSfen) {
-        safeWrite(`position sfen ${lastSfen}\n`);
+        safeWrite(`position sfen ${sanitizeUSI(lastSfen)}\n`);
         safeWrite('go infinite\n');
       }
     } catch (e) {
@@ -285,17 +474,14 @@ function connectToServer(config) {
     } finally {
       setChangingOption(false);
       // ★設定同期: 変更後の実際の値をブラウザへ通知
-      if (socket?.connected && currentConfig?.engineOptions) {
-        socket.emit('connector_engine_settings', {
-          Threads: currentConfig.engineOptions.Threads,
-          MultiPV: currentConfig.engineOptions.MultiPV,
-        });
-      }
+      emitEngineSettings();
     }
   });
+
 }
 
 function disconnectFromServer() {
+  clearEngineIdleShutdown();
   if (engineProcess) {
     try { engineProcess.stdin.write('quit\n'); } catch (e) {}
     engineProcess.kill();
@@ -306,16 +492,17 @@ function disconnectFromServer() {
     socket = null;
   }
   isAnalyzing = false;
-  sendStatus({ connected: false, engineRunning: false });
+  sendStatus(buildStatus(false, false));
   log('切断しました');
 }
 
 // --- エンジン起動 ---
-let isStartingEngine = false;
+let engineStartPromise = null;
 
 // ★旧エンジンを安全に終了させる（quit → SIGTERM → 3秒後にフォースキル）
 function killEngineProcess() {
   return new Promise((resolve) => {
+    clearEngineIdleShutdown();
     if (!engineProcess) { resolve(); return; }
 
     const proc = engineProcess;
@@ -342,33 +529,33 @@ function killEngineProcess() {
 }
 
 async function startEngine(config) {
-  // ★再入防止: 同時に複数のstartEngineが走らないようにする
-  if (isStartingEngine) {
-    log('エンジン起動中のため、起動要求をスキップしました');
-    return;
+  if (engineStartPromise) {
+    log('エンジン起動中のため、完了を待ちます');
+    return engineStartPromise;
   }
-  isStartingEngine = true;
 
-  try {
+  engineStartPromise = (async () => {
+    const normalizedConfig = normalizeConfig(config);
+
     // ★修正: 旧エンジンの終了を待ってから新エンジンを起動（二重起動防止）
     await killEngineProcess();
 
-    const enginePath = config.enginePath;
+    const enginePath = normalizedConfig.enginePath;
 
     if (!enginePath || !fs.existsSync(enginePath)) {
       log(`エンジンが見つかりません: ${enginePath || '(未設定)'}`);
-      sendStatus({ connected: !!socket?.connected, engineRunning: false });
-      return;
+      sendStatus(buildStatus(!!socket?.connected, false));
+      return false;
     }
 
     log(`エンジン起動: ${path.basename(enginePath)}`);
-    log(`[DIAG] 適用オプション: ${JSON.stringify(config.engineOptions || {})}`);
+    log(`[DIAG] 適用オプション: ${JSON.stringify(normalizedConfig.engineOptions || {})}`);
     const proc = spawn(enginePath, [], { cwd: path.dirname(enginePath) });
     engineProcess = proc;
 
     proc.stdin.write('usi\n');
-    if (config.engineOptions) {
-      for (const [key, value] of Object.entries(config.engineOptions)) {
+    if (normalizedConfig.engineOptions) {
+      for (const [key, value] of Object.entries(normalizedConfig.engineOptions)) {
         proc.stdin.write(`setoption name ${key} value ${value}\n`);
       }
     }
@@ -386,7 +573,7 @@ async function startEngine(config) {
         const trimmed = line.trim();
         if (trimmed === 'readyok') {
           log('エンジン準備完了');
-          sendStatus({ connected: !!socket?.connected, engineRunning: true });
+          sendStatus(buildStatus(!!socket?.connected, true));
         }
         if (isAnalyzing && trimmed.startsWith('info') && trimmed.includes('score')) {
           if (socket?.connected) {
@@ -428,24 +615,40 @@ async function startEngine(config) {
       engineProcess = null;
       // ★デッドロック防止: エンジン終了時にフラグを強制リセット
       setChangingOption(false);
+      const wasAnalyzing = isAnalyzing;
       isAnalyzing = false;
-      sendStatus({ connected: !!socket?.connected, engineRunning: false });
+      sendStatus(buildStatus(!!socket?.connected, false));
 
       // ★エンジン自動再起動（意図しないクラッシュ時）
-      if (currentConfig && socket?.connected && code !== 0 && code !== null) {
+      const shouldRestart = currentConfig && socket?.connected && code !== 0 && code !== null &&
+        (!isOnDemandEngineMode(currentConfig) || wasAnalyzing);
+      if (shouldRestart) {
         const now = Date.now();
         engineRestartTimestamps = engineRestartTimestamps.filter(t => now - t < ENGINE_RESTART_WINDOW_MS);
         if (engineRestartTimestamps.length < ENGINE_RESTART_LIMIT) {
           engineRestartTimestamps.push(now);
           log(`⚠️ エンジンがクラッシュしました。自動再起動します... (${engineRestartTimestamps.length}/${ENGINE_RESTART_LIMIT})`);
-          setTimeout(() => startEngine(currentConfig), 1000);
+          setTimeout(async () => {
+            const started = await startEngine(currentConfig);
+            if (started && wasAnalyzing && lastSfen) {
+              isAnalyzing = true;
+              safeWrite(`position sfen ${sanitizeUSI(lastSfen)}\n`);
+              safeWrite('go infinite\n');
+            }
+          }, 1000);
         } else {
           log('❌ エンジンの再起動回数が上限に達しました。手動で再接続してください。');
         }
       }
     });
+
+    return true;
+  })();
+
+  try {
+    return await engineStartPromise;
   } finally {
-    isStartingEngine = false;
+    engineStartPromise = null;
   }
 }
 
@@ -487,12 +690,15 @@ function setupIPC() {
     totalMemoryMB: Math.floor(os.totalmem() / (1024 * 1024)),
   }));
 
-  ipcMain.handle('save-config', (_, config) => {
+  ipcMain.handle('save-config', async (_, config) => {
     if (!config || typeof config !== 'object' || typeof config.apiKey !== 'string' || typeof config.enginePath !== 'string') {
-      return false;
+      return { ok: false };
     }
-    saveConfig(config);
-    return true;
+    const prevConfig = currentConfig ? normalizeConfig(currentConfig) : null;
+    const nextConfig = normalizeConfig(config);
+    saveConfig(nextConfig);
+    const result = await applyConfigUpdate(nextConfig, prevConfig);
+    return { ok: true, ...result };
   });
 
   ipcMain.handle('select-engine-file', async () => {

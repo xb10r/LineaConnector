@@ -249,6 +249,20 @@ header h1 {
 }
 .options-grid.compact { margin-top: 2px; }
 
+.check-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.check-option.compact { margin-top: 8px; }
+.check-option input {
+  width: auto;
+  margin: 0;
+}
+
 .settings-actions {
   display: flex;
   gap: 4px;

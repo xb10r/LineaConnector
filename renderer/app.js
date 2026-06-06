@@ -1,6 +1,9 @@
 // ShogiStack Connector — Renderer (app.js)
 (async () => {
   const $ = (sel) => document.querySelector(sel);
+  const DEFAULT_SERVER_URL = 'https://shogistack-server.onrender.com';
+  const ENGINE_MODE_ALWAYS = 'always';
+  const ENGINE_MODE_ON_DEMAND = 'onDemand';
   const config = await window.connector.getConfig();
   const version = await window.connector.getVersion();
   const sysInfo = await window.connector.getSystemInfo();
@@ -57,9 +60,10 @@
     $('#wizard-back3').addEventListener('click', () => showStep(2));
     $('#wizard-finish').addEventListener('click', async () => {
       const newConfig = {
-        serverUrl: 'https://shogistack-server.onrender.com',
+        serverUrl: DEFAULT_SERVER_URL,
         apiKey: apikeyInput.value.trim(),
         enginePath: engineInput.value,
+        engineMode: $('#wizard-engine-ondemand').checked ? ENGINE_MODE_ON_DEMAND : ENGINE_MODE_ALWAYS,
         engineOptions: {
           Threads: parseInt($('#wizard-threads').value, 10) || 4,
           USI_Hash: parseInt($('#wizard-hash').value, 10) || 1024,
@@ -117,6 +121,7 @@
     $('#cfg-hash').value = opts.USI_Hash || 1024;
     $('#cfg-multipv').value = opts.MultiPV || 3;
     $('#cfg-fvscale').value = opts.fv_scale || 24;
+    $('#cfg-engine-ondemand').checked = cfg.engineMode === ENGINE_MODE_ON_DEMAND;
 
     if (cfg.enginePath) {
       const name = cfg.enginePath.split('/').pop();
@@ -125,6 +130,8 @@
   }
 
   function setupMainHandlers(cfg) {
+    let activeConfig = { ...cfg };
+
     // API Key visibility toggle
     let keyVisible = false;
     $('#btn-toggle-key').addEventListener('click', () => {
@@ -155,9 +162,10 @@
       if (threads > maxThreads) { threads = maxThreads; $('#cfg-threads').value = threads; addLog(`Threadsを${maxThreads}に制限しました (CPUコア数上限)`); }
       if (hash > maxHashMB) { hash = maxHashMB; $('#cfg-hash').value = hash; addLog(`Hashを${maxHashMB}MBに制限しました (メモリ75%上限)`); }
       const updated = {
-        serverUrl: cfg.serverUrl || 'https://shogistack-server.onrender.com',
+        serverUrl: activeConfig.serverUrl || DEFAULT_SERVER_URL,
         apiKey: $('#cfg-apikey').value,
         enginePath: $('#cfg-engine').value,
+        engineMode: $('#cfg-engine-ondemand').checked ? ENGINE_MODE_ON_DEMAND : ENGINE_MODE_ALWAYS,
         engineOptions: {
           Threads: threads,
           USI_Hash: hash,
@@ -165,8 +173,19 @@
           fv_scale: parseInt($('#cfg-fvscale').value, 10) || 24,
         }
       };
-      await window.connector.saveConfig(updated);
-      addLog('設定を保存しました');
+      const result = await window.connector.saveConfig(updated);
+      if (result?.ok) {
+        activeConfig = updated;
+        addLog(result.restartedSocket
+          ? '設定を保存し、接続を更新しました'
+          : result.restartedEngine
+            ? '設定を保存し、エンジンを再起動しました'
+            : result.deferredEngineStart
+              ? '設定を保存しました（次回解析時に反映）'
+              : '設定を保存しました');
+      } else {
+        addLog('⚠ 設定を保存できませんでした');
+      }
     });
 
     // Reconnect
@@ -174,6 +193,7 @@
       await window.connector.disconnect();
       const freshConfig = await window.connector.getConfig();
       if (freshConfig) {
+        activeConfig = freshConfig;
         populateSettings(freshConfig);
         window.connector.connect(freshConfig);
       }
@@ -194,13 +214,14 @@
       text.textContent = 'OFFLINE';
     }
 
-    engineStatus.textContent = status.engineRunning ? '待機中' : '停止';
+    const isOnDemandIdle = status.connected && !status.engineRunning && status.engineMode === ENGINE_MODE_ON_DEMAND;
+    engineStatus.textContent = status.engineRunning ? '待機中' : (isOnDemandIdle ? '省メモリ待機' : '停止');
 
     // ステータスバー更新
     const sbConn = $('#sb-connection');
     const sbEngine = $('#sb-engine');
     if (sbConn) sbConn.textContent = `接続: ${status.connected ? 'オンライン' : 'オフライン'}`;
-    if (sbEngine) sbEngine.textContent = `エンジン: ${status.engineRunning ? '待機中' : '停止'}`;
+    if (sbEngine) sbEngine.textContent = `エンジン: ${status.engineRunning ? '待機中' : (isOnDemandIdle ? '省メモリ待機' : '停止')}`;
   });
 
   window.connector.onLogMessage((msg) => {
