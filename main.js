@@ -8,7 +8,11 @@ const { spawn } = require('child_process');
 const { autoUpdater } = require('electron-updater');
 
 const CURRENT_VERSION = `v${require('./package.json').version}`;
-const DEFAULT_SERVER_URL = 'https://shogistack-server.onrender.com';
+const DEFAULT_SERVER_URL = 'https://api.lineashogi.com';
+const LEGACY_SERVER_URLS = new Set([
+  'https://shogistack-server.onrender.com',
+  'http://shogistack-server.onrender.com',
+]);
 const ENGINE_MODE_ALWAYS = 'always';
 const ENGINE_MODE_ON_DEMAND = 'onDemand';
 const ENGINE_IDLE_SHUTDOWN_DELAY_MS = 3000;
@@ -38,13 +42,25 @@ function getEngineMode(config) {
   return config?.engineMode === ENGINE_MODE_ON_DEMAND ? ENGINE_MODE_ON_DEMAND : ENGINE_MODE_ALWAYS;
 }
 
+function normalizeServerUrl(value) {
+  const serverUrl = String(value || '').trim().replace(/\/+$/, '');
+  if (!serverUrl || LEGACY_SERVER_URLS.has(serverUrl)) {
+    return DEFAULT_SERVER_URL;
+  }
+  return serverUrl;
+}
+
 function normalizeConfig(config) {
   return {
     ...config,
-    serverUrl: config?.serverUrl || DEFAULT_SERVER_URL,
+    serverUrl: normalizeServerUrl(config?.serverUrl),
     engineMode: getEngineMode(config),
     engineOptions: { ...(config?.engineOptions || {}) },
   };
+}
+
+function configsDiffer(a, b) {
+  return JSON.stringify(a || null) !== JSON.stringify(b || null);
 }
 
 function isOnDemandEngineMode(config = currentConfig) {
@@ -91,7 +107,13 @@ function migrateOldConfig() {
 function loadConfig() {
   try {
     if (fs.existsSync(CONFIG_PATH)) {
-      return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
+      const parsed = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
+      const normalized = normalizeConfig(parsed);
+      if (configsDiffer(parsed, normalized)) {
+        fs.writeFileSync(CONFIG_PATH, JSON.stringify(normalized, null, 2));
+        log('旧サーバーURLをLinea APIへ移行しました');
+      }
+      return normalized;
     }
   } catch (e) {
     log(`設定読み込みエラー: ${e.message}`);

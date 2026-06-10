@@ -1,7 +1,7 @@
 // Linea Connector — Renderer (app.js)
 (async () => {
   const $ = (sel) => document.querySelector(sel);
-  const DEFAULT_SERVER_URL = 'https://shogistack-server.onrender.com';
+  const DEFAULT_SERVER_URL = 'https://api.lineashogi.com';
   const ENGINE_MODE_ALWAYS = 'always';
   const ENGINE_MODE_ON_DEMAND = 'onDemand';
   const config = await window.connector.getConfig();

@@ -1,3 +1,12 @@
+## v4.2.6 Linea Migration
+
+- **Migration: 既存設定の旧API URLを自動移行**
+  - 保存済みの `https://shogistack-server.onrender.com` を起動時に `https://api.lineashogi.com` へ更新
+  - 新規セットアップ時の接続先も Linea API に変更
+- **Migration: 自動アップデート先を LineaConnector repo へ移行**
+  - 旧 `shogistack-connector` release からこの版へ更新後、次回以降は `lightspeed299/LineaConnector` の release を参照
+  - Windows 上の同一アプリ更新を保つため、内部 appId は legacy 値を維持
+
 ## v4.2.5 Settings Apply and Memory Saver
 
 - **Fix: 設定保存後に実行中のConnectorへ即時反映**
