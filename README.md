@@ -1,6 +1,6 @@
-# ShogiStack Connector
+# Linea Connector
 
-お手持ちのPCの将棋エンジン（USI対応）を ShogiStack に接続し、ブラウザ上でリアルタイムAI解析を行うためのデスクトップアプリです。
+お手持ちのPCの将棋エンジン（USI対応）を Linea に接続し、ブラウザ上でリアルタイムAI解析を行うためのデスクトップアプリです。
 
 ## ダウンロード
 
@@ -10,7 +10,7 @@
 
 ## これで何ができるか
 
-ShogiStack の**研究室**でConnectorを接続すると、以下の機能が使えるようになります。
+Linea の**研究室**でConnectorを接続すると、以下の機能が使えるようになります。
 
 - **リアルタイム解析** — 棋譜を1手進めるたびに、PCエンジンが自動で局面を解析
 - **複数候補手（MultiPV）表示** — 最善手だけでなく、次善手以降の候補も一覧表示
@@ -22,14 +22,14 @@ ShogiStack の**研究室**でConnectorを接続すると、以下の機能が�
 
 1. **インストーラーをダウンロード** — [Releases](https://github.com/lightspeed299/shogistack-connector/releases) から最新版を取得
 2. **初回セットアップ** — 初めて起動するとウィザードが表示されます
-   - ShogiStack で発行した API キーを貼り付け
+   - Linea で発行した API キーを貼り付け
    - エンジンの実行ファイル（.exe）を「選択」ボタンで指定
    - スレッド数等を設定
 3. **接続完了** — セットアップ後、自動的にサーバーへ接続されます
 
 ## 設定ファイルの場所
 
-- Windows: `%APPDATA%\shogistack-connector\config.json`
+- Windows: `%APPDATA%\linea-connector\config.json`
 
 設定を最初からやり直すには、上記ファイルを削除してアプリを再起動してください。
 

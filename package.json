@@ -1,7 +1,7 @@
 {
-  "name": "shogistack-connector",
+  "name": "linea-connector",
   "version": "4.2.5",
-  "description": "Local USI engine connector for ShogiStack analysis",
+  "description": "Local USI engine connector for Linea analysis",
   "author": "lightspeed299",
   "main": "main.js",
   "scripts": {
@@ -22,7 +22,7 @@
     "npmRebuild": false,
     "afterPack": "./afterPack.js",
     "appId": "com.shogistack.connector",
-    "productName": "ShogiStack Connector",
+    "productName": "Linea Connector",
     "files": [
       "main.js",
       "preload.js",
@@ -45,8 +45,8 @@
       "createStartMenuShortcut": true,
       "installerIcon": "assets/icon.ico",
       "uninstallerIcon": "assets/icon.ico",
-      "shortcutName": "ShogiStack Connector",
-      "artifactName": "ShogiStackConnector-Setup.${ext}"
+      "shortcutName": "Linea Connector",
+      "artifactName": "LineaConnector-Setup.${ext}"
     },
     "publish": {
       "provider": "github",

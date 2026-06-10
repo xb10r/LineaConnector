@@ -1,4 +1,4 @@
-// ShogiStack Connector — Electron Main Process
+// Linea Connector — Electron Main Process
 const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -60,7 +60,7 @@ function buildStatus(connected = !!socket?.connected, engineRunning = !!enginePr
 }
 
 // --- 設定ファイル ---
-// Electron標準の userData (%APPDATA%\shogistack-connector) を使用
+// Electron標準の userData (%APPDATA%\linea-connector) を使用
 function getConfigPath() {
   const dir = app.getPath('userData');
   return path.join(dir, 'config.json');
@@ -69,19 +69,22 @@ function getConfigPath() {
 // app.whenReady() 後に初期化するため遅延
 let CONFIG_PATH;
 
-// 旧フォルダ (ShogiStackConnector) → 新フォルダ (shogistack-connector) へ移行
+// 旧フォルダ → 新フォルダ (linea-connector) へ移行
 function migrateOldConfig() {
-  const oldDir = path.join(process.env.APPDATA || '', 'ShogiStackConnector');
-  const oldFile = path.join(oldDir, 'config.json');
-  if (fs.existsSync(oldFile) && !fs.existsSync(CONFIG_PATH)) {
-    try {
-      fs.copyFileSync(oldFile, CONFIG_PATH);
-      fs.rmSync(oldDir, { recursive: true, force: true });
-      log('旧設定を移行しました');
-    } catch (e) { /* 移行失敗は無視 */ }
-  } else if (fs.existsSync(oldDir) && fs.existsSync(CONFIG_PATH)) {
-    // 両方あれば旧フォルダだけ削除
-    try { fs.rmSync(oldDir, { recursive: true, force: true }); } catch (e) { /* */ }
+  const legacyDirs = ['shogistack-connector', 'ShogiStackConnector'];
+  for (const dirName of legacyDirs) {
+    const oldDir = path.join(process.env.APPDATA || '', dirName);
+    const oldFile = path.join(oldDir, 'config.json');
+    if (fs.existsSync(oldFile) && !fs.existsSync(CONFIG_PATH)) {
+      try {
+        fs.copyFileSync(oldFile, CONFIG_PATH);
+        fs.rmSync(oldDir, { recursive: true, force: true });
+        log('旧設定を移行しました');
+      } catch (e) { /* 移行失敗は無視 */ }
+    } else if (fs.existsSync(oldDir) && fs.existsSync(CONFIG_PATH)) {
+      // 両方あれば旧フォルダだけ削除
+      try { fs.rmSync(oldDir, { recursive: true, force: true }); } catch (e) { /* */ }
+    }
   }
 }
 
@@ -312,7 +315,7 @@ function connectToServer(config) {
     socket = null;
   }
 
-  log('ShogiStack Cloudに接続中...');
+  log('Linea Cloudに接続中...');
   sendStatus(buildStatus(false, !!engineProcess));
 
   socket = io(serverUrl, {
@@ -795,7 +798,7 @@ function createWindow() {
       nodeIntegration: false,
     },
     icon: path.join(__dirname, 'assets', 'icon.ico'),
-    title: `ShogiStack Connector ${CURRENT_VERSION}`,
+    title: `Linea Connector ${CURRENT_VERSION}`,
     autoHideMenuBar: true,
   });
 

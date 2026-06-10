@@ -1,4 +1,4 @@
-// ShogiStack Connector — Preload (Security Bridge)
+// Linea Connector — Preload (Security Bridge)
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('connector', {

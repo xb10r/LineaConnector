@@ -1,4 +1,4 @@
-// ShogiStack Connector — Renderer (app.js)
+// Linea Connector — Renderer (app.js)
 (async () => {
   const $ = (sel) => document.querySelector(sel);
   const DEFAULT_SERVER_URL = 'https://shogistack-server.onrender.com';
