@@ -1,6 +1,6 @@
 {
   "name": "linea-connector",
-  "version": "6.9.0",
+  "version": "6.9.1",
   "description": "Local USI engine connector for Linea analysis",
   "author": "lightspeed299",
   "main": "main.js",
@@ -17,8 +17,8 @@
   },
   "devDependencies": {
     "7zip-bin": "^5.2.0",
-    "electron": "41.3.0",
-    "electron-builder": "^26.8.1",
+    "electron": "45.0.0",
+    "electron-builder": "^26.18.0",
     "rcedit": "^5.0.2",
     "socket.io": "^4.8.3"
   }

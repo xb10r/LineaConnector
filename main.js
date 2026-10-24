@@ -1232,6 +1232,32 @@ function startBatchLoop() {
   });
 }
 
+// --- ファイル選択ダイアログの開始フォルダ ---
+// Electron 43 以降、defaultPath を省略すると毎回「ダウンロード」から開く（OS が前回のフォルダを
+// 覚えなくなった）。直前に選んだフォルダ → 設定済みファイルのフォルダの順で開く
+let lastDialogDir = '';
+
+function dialogDefaultPath(configuredPaths) {
+  const dirs = [lastDialogDir, ...configuredPaths.map((p) => (p ? path.dirname(p.replace(/\//g, path.sep)) : ''))];
+  for (const dir of dirs) {
+    try {
+      if (dir && fs.statSync(dir).isDirectory()) return dir;
+    } catch (_) { /* 消えたフォルダは飛ばす */ }
+  }
+  return undefined;
+}
+
+async function selectFile(options, configuredPaths) {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    ...options,
+    defaultPath: dialogDefaultPath(configuredPaths),
+    properties: ['openFile'],
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  lastDialogDir = path.dirname(result.filePaths[0]);
+  return result.filePaths[0].replace(/\\/g, '/');
+}
+
 // --- IPC Handlers ---
 function setupIPC() {
   ipcMain.handle('get-config', () => loadConfig());
@@ -1254,17 +1280,15 @@ function setupIPC() {
     return { ok: true, ...result };
   });
 
-  ipcMain.handle('select-engine-file', async () => {
-    const result = await dialog.showOpenDialog(mainWindow, {
+  ipcMain.handle('select-engine-file', () => {
+    const cfg = currentConfig || loadConfig();
+    return selectFile({
       title: 'エンジンを選択',
       filters: [
         { name: '実行ファイル', extensions: ['exe', 'bat', 'cmd'] },
         { name: 'すべてのファイル', extensions: ['*'] }
       ],
-      properties: ['openFile']
-    });
-    if (result.canceled || result.filePaths.length === 0) return null;
-    return result.filePaths[0].replace(/\\/g, '/');
+    }, [cfg?.enginePath]);
   });
 
   ipcMain.handle('check-eval-files', (_, enginePath) => {
@@ -1310,31 +1334,27 @@ function setupIPC() {
   });
 
   // 評価関数ファイル選択
-  ipcMain.handle('select-eval-file', async () => {
-    const result = await dialog.showOpenDialog(mainWindow, {
+  ipcMain.handle('select-eval-file', () => {
+    const cfg = currentConfig || loadConfig();
+    return selectFile({
       title: '評価関数ファイルを選択',
       filters: [
         { name: '評価関数 (bin / nnue / onnx)', extensions: ['bin', 'nnue', 'onnx'] },
         { name: 'すべてのファイル', extensions: ['*'] }
       ],
-      properties: ['openFile']
-    });
-    if (result.canceled || result.filePaths.length === 0) return null;
-    return result.filePaths[0].replace(/\\/g, '/');
+    }, [cfg?.evalPath, cfg?.enginePath]);
   });
 
   // 定跡ファイル選択
-  ipcMain.handle('select-book-file', async () => {
-    const result = await dialog.showOpenDialog(mainWindow, {
+  ipcMain.handle('select-book-file', () => {
+    const cfg = currentConfig || loadConfig();
+    return selectFile({
       title: '定跡ファイルを選択（.db / .ybb）',
       filters: [
         { name: '定跡DB (.db / .ybb)', extensions: ['db', 'ybb'] },
         { name: 'すべてのファイル', extensions: ['*'] }
       ],
-      properties: ['openFile']
-    });
-    if (result.canceled || result.filePaths.length === 0) return null;
-    return result.filePaths[0].replace(/\\/g, '/');
+    }, [cfg?.bookPath, cfg?.enginePath]);
   });
 
   ipcMain.handle('connect', (_, config) => {
