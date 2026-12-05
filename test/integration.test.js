@@ -22,7 +22,7 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'linea-connector-e2e-'));
   const mockPath = path.join(__dirname, 'mock-usi-engine.js');
   const batPath = path.join(tmp, 'engine.bat');
-  fs.writeFileSync(batPath, `@echo off\r\nnode "${mockPath}" %*\r\n`);
+  fs.writeFileSync(batPath, `@echo off\r\nnode "${mockPath}" slow-readyok %*\r\n`);
 
   // --- モックサーバー ---
   const httpServer = http.createServer();
@@ -103,6 +103,7 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
     assert.ok(conn.data.deviceName.length > 0);
     assert.match(conn.data.deviceId, /^[a-f0-9-]{36}$/);
     assert.equal(conn.data.capabilities.connectorMatchV1, true);
+    assert.equal(conn.data.capabilities.batchLoopV2, true);
     assert.equal(conn.data.protocolVersion, 1);
     await waitEvent((e) => e.name === 'connector_ready', 5000, 'connector_ready');
 
@@ -144,6 +145,43 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
     // オプション変更 → 設定同期が返る
     connSocket.emit('set_engine_option', { name: 'MultiPV', value: 2 });
     await waitEvent((e) => e.name === 'connector_engine_settings' && e.data?.MultiPV === 2, 10000, 'settings sync MultiPV=2');
+
+    // MultiPV>1 での連続バッチ + 完了直後の次ジョブ到着レース(slow-readyok 150ms 窓で検証)
+    const onChainedBatchResult = (data) => {
+      if (data?.jobId === 'job2' && data?.sfen === POS_A) {
+        connSocket.emit('connector:analyze_batch', {
+          jobId: 'job2',
+          positions: [{ sfen: POS_B }],
+          secondsPerMove: 1,
+          doneCount: 1,
+          totalCount: 2,
+        });
+      } else if (data?.jobId === 'job2' && data?.sfen === POS_B) {
+        // job2 完走(=ensureEngineMultiPV(2) の isready 150ms 待ち突入)と同時に次ジョブを投入
+        connSocket.emit('connector:analyze_batch', {
+          jobId: 'job3',
+          positions: [{ sfen: STARTPOS }],
+          secondsPerMove: 1,
+          doneCount: 0,
+          totalCount: 1,
+        });
+      }
+    };
+    connSocket.on('connector:analysis_result', onChainedBatchResult);
+    connSocket.emit('connector:analyze_batch', {
+      jobId: 'job2',
+      positions: [{ sfen: POS_A }],
+      secondsPerMove: 1,
+      doneCount: 0,
+      totalCount: 2,
+    });
+    await waitEvent(
+      () => countOf('connector:analysis_result', (e) => e.data?.jobId === 'job3') >= 1,
+      25000,
+      'chained multi-batch + MultiPV restore race completes without stalling',
+    );
+    connSocket.off('connector:analysis_result', onChainedBatchResult);
+    assert.equal(countOf('connector:analysis_result', (e) => e.data?.jobId === 'job2'), 2);
 
     // 再解析 → reset_engine 後も解析が再開される
     connSocket.emit('request_analysis', { sfen: POS_A, turn: 'w' });

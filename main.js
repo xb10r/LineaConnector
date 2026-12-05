@@ -45,7 +45,7 @@ function sanitizeDeviceMeta(value, fallback, maxLength) {
 function getConnectorIdentity() {
   return {
     deviceId: currentConfig?.deviceId,
-    capabilities: { connectorMatchV1: true },
+    capabilities: { connectorMatchV1: true, batchLoopV2: true },
     protocolVersion: 1,
     deviceName: sanitizeDeviceMeta(os.hostname(), 'Windows PC', 64),
     platform: sanitizeDeviceMeta(`${os.type()} ${os.arch()}`, 'Windows', 32),
@@ -544,7 +544,7 @@ async function applyConfigUpdate(nextConfig, prevConfig) {
   const engineModeChanged = getEngineMode(prevConfig) !== getEngineMode(nextConfig);
 
   if (engineConfigChanged) {
-    if (isOnDemandEngineMode(nextConfig) && !isAnalyzing) {
+    if (isOnDemandEngineMode(nextConfig) && !isAnalyzing && !batchActive) {
       if (engine) {
         log('設定を保存しました。省メモリモードのため、次回解析時に新しいエンジン設定で起動します');
         await stopEngineProcess();
@@ -1086,7 +1086,7 @@ async function startEngine(config) {
       engineRestartTimestamps.push(now);
       log(`⚠️ エンジンが異常終了しました。自動再起動します... (${engineRestartTimestamps.length}/${ENGINE_RESTART_LIMIT})`);
       setTimeout(async () => {
-        if (matchSession.busy) return;
+        if (matchSession.busy || engine?.running || engineStartPromise) return;
         const started = await startEngine(currentConfig);
         if (started && engine && wasAnalyzing && lastSfen) {
           // 再起動後はハッシュが空の状態からの再解析になる（結果は新規探索として届く）
@@ -1147,76 +1147,113 @@ async function startEngine(config) {
 }
 
 // --- バックグラウンド全解析ループ ---
+// バッチ間の往復(最後の結果送信 → サーバーの次バッチ到着)を待つ短い猶予。
+// この間に次バッチが届けば MultiPV=1 のまま探索を継続でき、余計な isready 往復も省ける。
+const BATCH_NEXT_WAIT_STEPS = 8;
+const BATCH_NEXT_WAIT_STEP_MS = 50;
+
 function startBatchLoop() {
   if (batchActive || matchSession.busy) return;
   batchActive = true;
   batchLoopPromise = (async () => {
-    while (batchQueue.length > 0) {
-      if (matchSession.busy) { batchQueue = []; break; }
-      if (!socket?.connected) {
-        batchQueue = [];
-        break;
-      }
-      // 対話解析を優先
-      if (isAnalyzing) {
-        await sleep(1000);
-        continue;
-      }
-      if (!engine || !engine.running) {
-        if (isOnDemandEngineMode(currentConfig)) {
-          log('省メモリモード: バッチ解析のためエンジンを起動します');
-        }
-        const started = await startEngine(currentConfig);
-        if (!started || !engine) {
-          log('バッチ解析を中止: エンジンが起動していません');
+    while (true) {
+      while (batchQueue.length > 0) {
+        if (matchSession.busy) { batchQueue = []; break; }
+        if (!socket?.connected) {
           batchQueue = [];
           break;
         }
-      }
-      clearEngineIdleShutdown();
-      const item = batchQueue.shift();
-      if (!item) break;
+        // 対話解析を優先
+        if (isAnalyzing) {
+          await sleep(1000);
+          continue;
+        }
+        if (!engine || !engine.running) {
+          if (isOnDemandEngineMode(currentConfig)) {
+            log('省メモリモード: バッチ解析のためエンジンを起動します');
+          }
+          const started = await startEngine(currentConfig);
+          if (!started || !engine) {
+            log('バッチ解析を中止: エンジンが起動していません');
+            batchQueue = [];
+            break;
+          }
+        }
+        clearEngineIdleShutdown();
+        const item = batchQueue.shift();
+        if (!item) break;
 
-      // ★バッチは multipv1 の結果しか使わないので MultiPV=1 で探索する(深さ優先)。
-      //   対話解析が割り込むと request_analysis 側で設定値へ戻る
-      await ensureEngineMultiPV(1);
-      if (matchSession.busy || isAnalyzing || !engine || !engine.running) {
-        // setoption 待ちの間に割り込み/エンジン停止 → 再キューしてループ先頭の処理に任せる
-        if (!matchSession.busy) batchQueue.unshift(item);
+        // ★バッチは multipv1 の結果しか使わないので MultiPV=1 で探索する(深さ優先)。
+        //   対話解析が割り込むと request_analysis 側で設定値へ戻る
+        await ensureEngineMultiPV(1);
+        if (matchSession.busy || isAnalyzing || !engine || !engine.running) {
+          // setoption 待ちの間に割り込み/エンジン停止 → 再キューしてループ先頭の処理に任せる
+          if (!matchSession.busy) batchQueue.unshift(item);
+          continue;
+        }
+
+        const res = await engine.search(item.sfen, { type: 'movetime', movetimeMs: batchSecondsPerMove * 1000 });
+        if (res.status === 'done') {
+          markActivity();
+          if (socket?.connected && !matchSession.busy && !stoppedBatchJobs.has(item.jobId)) {
+            const payload = { jobId: item.jobId, sfen: item.sfen,
+              ...(item.batchEpoch ? { batchEpoch: item.batchEpoch } : {}) };
+            const lp = res.lastParsed;
+            if (lp) {
+              if (lp.scoreMate !== undefined) payload.scoreMate = lp.scoreMate;
+              else if (lp.scoreCP !== undefined) payload.scoreCp = lp.scoreCP;
+            }
+            if (res.bestmove && res.bestmove !== 'resign' && res.bestmove !== 'win') {
+              payload.bestMove = res.bestmove;
+            }
+            socket.emit('connector:analysis_result', payload);
+            batchJobDone += 1;
+            sendStatus(buildStatus());
+            // 10 局面ごと・ジョブ完走時にジョブ全体の進捗を出す
+            if (batchJobDone % 10 === 0 || batchJobDone === batchJobTotal) {
+              log(`バッチ解析: ${batchJobDone}/${batchJobTotal || '?'} 局面完了`);
+            }
+          }
+        } else {
+          // preempted: 対話解析・切断・エンジン再起動などで破棄された → 再キュー
+          if (!matchSession.busy && !stoppedBatchJobs.has(item.jobId)) {
+            batchQueue.unshift(item);
+          }
+          await sleep(200);
+        }
+      }
+
+      // ジョブ未完ならサーバーからの次バッチ到着を少し待つ（MultiPV 1↔N の往復抑止）
+      if (
+        batchQueue.length === 0
+        && socket?.connected
+        && !matchSession.busy
+        && !isAnalyzing
+        && batchJobId
+        && !stoppedBatchJobs.has(batchJobId)
+        && batchJobTotal > 0
+        && batchJobDone < batchJobTotal
+      ) {
+        for (let i = 0; i < BATCH_NEXT_WAIT_STEPS && batchQueue.length === 0; i++) {
+          if (!socket?.connected || matchSession.busy || isAnalyzing || stoppedBatchJobs.has(batchJobId)) break;
+          await sleep(BATCH_NEXT_WAIT_STEP_MS);
+        }
+        if (batchQueue.length > 0 && socket?.connected && !matchSession.busy) {
+          continue;
+        }
+      }
+
+      // バッチが MultiPV=1 に切り替えていた場合は設定値へ復元
+      await ensureEngineMultiPV(configuredMultiPV());
+
+      // ★重要: ensureEngineMultiPV の isready→readyok 待ち中に次バッチが届いた場合、
+      //   受信時の startBatchLoop() は batchActive===true で早期 return しているため、
+      //   ここで抜けると batchQueue に次バッチを抱えたまま停止してしまう。再確認して継続する。
+      if (batchQueue.length > 0 && socket?.connected && !matchSession.busy) {
         continue;
       }
-
-      const res = await engine.search(item.sfen, { type: 'movetime', movetimeMs: batchSecondsPerMove * 1000 });
-      if (res.status === 'done') {
-        if (socket?.connected && !matchSession.busy && !stoppedBatchJobs.has(item.jobId)) {
-          const payload = { jobId: item.jobId, sfen: item.sfen,
-            ...(item.batchEpoch ? { batchEpoch: item.batchEpoch } : {}) };
-          const lp = res.lastParsed;
-          if (lp) {
-            if (lp.scoreMate !== undefined) payload.scoreMate = lp.scoreMate;
-            else if (lp.scoreCP !== undefined) payload.scoreCp = lp.scoreCP;
-          }
-          if (res.bestmove && res.bestmove !== 'resign' && res.bestmove !== 'win') {
-            payload.bestMove = res.bestmove;
-          }
-          socket.emit('connector:analysis_result', payload);
-          batchJobDone += 1;
-          sendStatus(buildStatus());
-          // 10 局面ごと・ジョブ完走時にジョブ全体の進捗を出す
-          if (batchJobDone % 10 === 0 || batchJobDone === batchJobTotal) {
-            log(`バッチ解析: ${batchJobDone}/${batchJobTotal || '?'} 局面完了`);
-          }
-        }
-      } else {
-        // preempted: 対話解析・切断・エンジン再起動などで破棄された → 再キュー
-        if (!matchSession.busy && !stoppedBatchJobs.has(item.jobId)) {
-          batchQueue.unshift(item);
-        }
-        await sleep(200);
-      }
+      break;
     }
-    // バッチが MultiPV=1 に切り替えていた場合は設定値へ復元
-    await ensureEngineMultiPV(configuredMultiPV());
     batchActive = false;
     sendStatus(buildStatus());
     scheduleEngineIdleShutdown();
