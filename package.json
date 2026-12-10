@@ -2,7 +2,7 @@
   "name": "linea-connector",
   "version": "6.9.2",
   "description": "Local USI engine connector for Linea analysis",
-  "author": "lightspeed299",
+  "author": "xb10r",
   "main": "main.js",
   "scripts": {
     "start": "electron .",

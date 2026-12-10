@@ -36,7 +36,7 @@ module.exports = {
   },
   publish: {
     provider: 'github',
-    owner: 'lightspeed299',
+    owner: 'xb10r',
     repo: 'LineaConnector',
   },
 };

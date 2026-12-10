@@ -4,7 +4,7 @@
 
 ## ダウンロード
 
-[最新版をダウンロード](https://github.com/lightspeed299/LineaConnector/releases/latest) — Windows専用
+[最新版をダウンロード](https://github.com/xb10r/LineaConnector/releases/latest) — Windows専用
 
 > ⚠️ Edge等のブラウザでは「安全にダウンロードできません」と表示される場合があります。**Google Chrome** でのダウンロードを推奨します。
 
@@ -20,7 +20,7 @@ Linea の**研究室**でConnectorを接続すると、以下の機能が使え�
 
 ## セットアップ手順
 
-1. **インストーラーをダウンロード** — [Releases](https://github.com/lightspeed299/LineaConnector/releases) から最新版を取得
+1. **インストーラーをダウンロード** — [Releases](https://github.com/xb10r/LineaConnector/releases) から最新版を取得
 2. **初回セットアップ** — 初めて起動するとウィザードが表示されます
    - Linea で発行した API キーを貼り付け
    - エンジンの実行ファイル（.exe）を「選択」ボタンで指定
