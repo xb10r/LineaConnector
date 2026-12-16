@@ -70,6 +70,7 @@ function stopSearch(sendBestmove) {
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (raw) => {
   const line = raw.trim();
+  if (process.env.MOCK_USI_TRACE) require('fs').appendFileSync(process.env.MOCK_USI_TRACE, line + '\n');
   if (line === 'usi') {
     out('id name MockEngine');
     out('id author Linea');
@@ -77,7 +78,8 @@ rl.on('line', (raw) => {
     out('option name MultiPV type spin default 1 min 1 max 10');
     out('option name FV_SCALE type spin default 16 min 1 max 128');
     if (!has('no-evaldir')) out('option name EvalDir type string default <empty>');
-    out('option name ClearHash type button');
+    if (has('hash-only')) out('option name Hash type spin default 16 min 1 max 128');
+    if (!has('no-clear')) out(has('spaced-clear') ? 'option name Clear Hash type button' : 'option name ClearHash type button');
     out('option name Style type combo default Normal var Normal var Aggressive');
     if (!has('slow-usiok')) out('usiok');
     return;

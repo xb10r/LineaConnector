@@ -150,6 +150,7 @@ class UsiEngine {
     this.reservedGo = null;      // {sfen, spec:{infinite?|movetimeMs?}}
     this.reservedOptions = [];   // [ [name, value], ... ] 探索/初期化中に受けた変更
     this.newGamePending = false;
+    this.newGameAfterReady = false;
     this.readyWaiters = [];      // 適用サイクル完了(チェーン全消化)を待つ resolve 群
 
     // 実行中の movetime 探索(バッチ用)。infinite 解析はここに載せない。
@@ -235,9 +236,16 @@ class UsiEngine {
         return;
       }
       this.proc = proc;
+      this._launched = false;
+      this.declaredOptions = {};
+      this.id = { name: null, author: null };
       this.state = STATE.LAUNCHING;
       this._hist('*', `launch: ${this.cmd} (pid=${proc.pid ?? '?'})`);
 
+      // stdin が閉じた直後の write は try/catch の外で EPIPE になる。
+      proc.stdin.on('error', (err) => {
+        if (this.proc === proc && this.running) this._wedge(`stdin: ${err.message}`);
+      });
       proc.on('error', (err) => {
         // ENOENT / EACCES 等。リスナが無いと Node プロセス例外になる
         if (this.proc !== proc) return;
@@ -308,6 +316,12 @@ class UsiEngine {
 
   // "name <NAME> type <TYPE> [default X] [min N] [max N] [var A]..."
   _onOptionDecl(args) {
+    // 一部のエンジンはハッシュ消去ボタンを空白入りの名前で宣言する。
+    const clear = /^name (clear hash) type button$/i.exec(args);
+    if (clear) {
+      this.declaredOptions[clear[1]] = { name: clear[1], type: 'button' };
+      return;
+    }
     const s = args.split(/\s+/);
     if (s.length < 4 || s[0] !== 'name' || s[2] !== 'type') {
       this.log(`不正な option 宣言を無視: option ${args}`);
@@ -336,10 +350,10 @@ class UsiEngine {
     this._clearTimer('usiok');
 
     // エンジンが宣言しなくても USI_Hash / USI_Ponder は存在するものとして扱う(USI 準拠)
-    if (!this.declaredOptions.USI_Hash) {
+    if (!this._resolveDeclared('USI_Hash')) {
       this.declaredOptions.USI_Hash = { name: 'USI_Hash', type: 'spin', default: 32, synthesized: true };
     }
-    if (!this.declaredOptions.USI_Ponder) {
+    if (!this._resolveDeclaredExact('USI_Ponder')) {
       this.declaredOptions.USI_Ponder = { name: 'USI_Ponder', type: 'check', default: 'true', synthesized: true };
     }
 
@@ -447,9 +461,12 @@ class UsiEngine {
   _onReadyOk() {
     if (this.state !== STATE.INITIALIZING) return;
     this._clearTimer('readyok');
+    if (!this._launched || this.newGameAfterReady) {
+      this.newGameAfterReady = false;
+      this._write('usinewgame');
+    }
     if (!this._launched) {
       this._launched = true;
-      this._write('usinewgame');
       const res = this._launchResolve;
       this._launchResolve = null; this._launchReject = null;
       if (res) res({ id: { ...this.id }, report: this.launchReport, declaredOptions: this.declaredOptions });
@@ -492,19 +509,20 @@ class UsiEngine {
         this.currentSearch.lastParsed = parsed;
       }
     }
-    if (this.onInfo) {
+    if (this.onInfo && !this._stopSent) {
       this.onInfo({ sfen: this.currentGoSfen, raw: line, parsed });
     }
   }
 
   // ---- アイドル時の予約消化チェーン ----
   // bestmove / readyok のたびに呼ばれ、
-  // ①予約オプション → ②usinewgame → (①②があれば isready) → ③予約 go の順に消化する。
+  // リセット時は gameover → 設定 → isready → readyok → usinewgame → 予約 go。
 
   _afterIdle() {
     if (this.state !== STATE.READY) return;
 
     let needApply = false;
+    if (this.newGamePending) this._write('gameover draw');
     if (this.reservedOptions.length > 0) {
       const entries = this.reservedOptions;
       this.reservedOptions = [];
@@ -514,7 +532,9 @@ class UsiEngine {
     }
     if (this.newGamePending) {
       this.newGamePending = false;
-      this._write('usinewgame');
+      const clear = this._resolveDeclaredExact('ClearHash') || this._resolveDeclaredExact('Clear Hash');
+      if (clear?.type === 'button') this._write(`setoption name ${clear.name}`);
+      this.newGameAfterReady = true;
       needApply = true;
     }
     if (needApply) {
@@ -531,7 +551,7 @@ class UsiEngine {
     if (this.readyWaiters.length > 0) {
       const ws = this.readyWaiters;
       this.readyWaiters = [];
-      for (const w of ws) w();
+      for (const w of ws) w({ applied: true });
     }
 
     if (this.reservedGo) {
@@ -707,7 +727,7 @@ class UsiEngine {
     for (const [k, v] of Object.entries(map)) this.engineOptions[k] = v;
     if (!this.running) return Promise.resolve({ applied: false, reason: 'not_running' });
     return new Promise((resolve) => {
-      this.readyWaiters.push(() => resolve({ applied: true }));
+      this.readyWaiters.push(resolve);
       this.reservedOptions.push(...Object.entries(map));
       if (this.state === STATE.SEARCHING) {
         if (this.currentSearch) {
@@ -723,11 +743,11 @@ class UsiEngine {
     });
   }
 
-  /** ハッシュクリア(usinewgame + isready)。適用完了で resolve。 */
+  /** ハッシュクリア。readyok 後に新しい対局を開始してから resolve。 */
   newGame() {
     if (!this.running) return Promise.resolve({ applied: false, reason: 'not_running' });
     return new Promise((resolve) => {
-      this.readyWaiters.push(() => resolve({ applied: true }));
+      this.readyWaiters.push(resolve);
       this.newGamePending = true;
       if (this.state === STATE.SEARCHING) {
         if (this.currentSearch) {
@@ -786,10 +806,11 @@ class UsiEngine {
     this._dropReservedGo();
     this.reservedOptions = [];
     this.newGamePending = false;
+    this.newGameAfterReady = false;
     if (this.readyWaiters.length > 0) {
       const ws = this.readyWaiters;
       this.readyWaiters = [];
-      for (const w of ws) w();
+      for (const w of ws) w({ applied: false, reason: 'engine_closed' });
     }
     this._failLaunch(new Error(reason || `engine closed (code=${code})`));
 

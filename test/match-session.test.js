@@ -18,8 +18,6 @@ function fixture(overrides = {}) {
   const ponders = [];
   let ponderInfo = null;
   const engine = { running: true, id: { name: 'Test Engine' },
-    setOptions: async (options) => { assert.deepEqual(options, { MultiPV: 1, USI_Ponder: false }); },
-    newGame: async () => {},
     search: (sfen, limit) => {
       if (limit.type === 'infinite') {
         ponders.push(limit.moves);
@@ -34,7 +32,10 @@ function fixture(overrides = {}) {
     gameOver: async () => { resolveSearch?.({ status: 'preempted' }); resolvePonder?.({ status: 'preempted' }); },
   };
   const session = new MatchSession({ engine: () => engine, deviceId: () => 'device1',
-    drain: async () => {}, prepare: async () => engine, restore: async () => { restores++; },
+    drain: async () => {}, prepare: async (_uri, options) => {
+      assert.deepEqual(options, { MultiPV: 1, USI_Ponder: false });
+      return engine;
+    }, restore: async () => { restores++; },
     status: () => {}, emit: (event, payload) => events.push({ event, payload }), ...overrides });
   return { session, engine, events, resolve: (value) => resolveSearch(value),
     searches: () => searches, restores: () => restores, ponders, setPonderInfo: (info) => { ponderInfo = info; } };

@@ -84,12 +84,10 @@ class MatchSession {
       try {
         await this.hooks.drain();
         if (this.session !== session || session.finished || session.cancelled) throw new Error('Preparation cancelled');
-        const engine = await this.hooks.prepare(session.engineUri);
+        // 対局には毎回新しいプロセスを使う。初回の isready 前に対局設定を渡す。
+        const engine = await this.hooks.prepare(session.engineUri, { MultiPV: 1, USI_Ponder: false });
         if (this.session !== session || session.finished || session.cancelled) throw new Error('Preparation cancelled');
         if (!engine?.running) throw new Error('Engine unavailable');
-        await engine.setOptions({ MultiPV: 1, USI_Ponder: false });
-        await engine.newGame();
-        if (this.session !== session || session.finished || session.cancelled || !engine.running) throw new Error('Preparation cancelled');
         session.ready = true;
         const result = { sessionId: session.sessionId, epoch: session.epoch, engineUri: session.engineUri,
           deviceId: this.hooks.deviceId(), engineName: engine.id?.name || '', ok: true };

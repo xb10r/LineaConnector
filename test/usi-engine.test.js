@@ -279,18 +279,49 @@ test('探索中のsetOptions: stop→bestmove後にsetoption→isreadyの順で�
   });
 });
 
-test('newGame: stop→usinewgame→isreadyでハッシュクリアされる', async () => {
+test('リセットはbestmoveを排出し、readyok後にusinewgameと最新局面だけを送る', async () => {
   await withEngine({}, async (engine) => {
     await engine.launch();
     engine.analyze('POS_A');
-    await waitFor(() => sent(engine).includes('go infinite'), 3000, 'go');
-    const res = await engine.newGame();
-    assert.equal(res.applied, true);
-    const lines = sent(engine);
-    const stopIdx = lines.indexOf('stop');
-    const ngIdx = lines.lastIndexOf('usinewgame');
-    const irIdx = lines.lastIndexOf('isready');
-    assert.ok(stopIdx > 0 && ngIdx > stopIdx && irIdx > ngIdx);
+    const reset = engine.newGame();
+    engine.analyze('POS_B');
+    engine.analyze('POS_C');
+    assert.equal((await reset).applied, true);
+    const lines = engine.history.map(h => h.line).filter(l => !l.startsWith('info '));
+    assert.deepEqual(lines.slice(lines.indexOf('stop')), [
+      'stop', 'bestmove 7g7f ponder 3c3d', 'gameover draw', 'setoption name ClearHash',
+      'isready', 'readyok', 'usinewgame', 'position sfen POS_C', 'go infinite',
+    ]);
+  });
+});
+
+test('Hashの実宣言と範囲を合成USI_Hashより優先し、明示リセット時だけボタンを押す', async () => {
+  await withEngine({ behaviors: ['hash-only', 'spaced-clear'], engineOptions: { USI_Hash: 512 } }, async (engine) => {
+    await engine.launch();
+    assert.deepEqual(sent(engine), ['usi', 'setoption name Hash value 128', 'isready', 'usinewgame']);
+    await engine.newGame();
+    assert.deepEqual(sent(engine).slice(-4), ['gameover draw', 'setoption name Clear Hash', 'isready', 'usinewgame']);
+  });
+  await withEngine({ behaviors: ['no-clear'] }, async (engine) => {
+    await engine.launch();
+    engine.analyze('POS_A');
+    await engine.stopAndWait();
+    assert.equal(sent(engine).at(-1), 'stop');
+    await engine.newGame();
+    assert.deepEqual(sent(engine).slice(-3), ['gameover draw', 'isready', 'usinewgame']);
+  });
+});
+
+test('readyok前の終了はリセットと設定を失敗にし、同じインスタンスを再起動できる', async () => {
+  await withEngine({ behaviors: ['slow-readyok'] }, async (engine) => {
+    await engine.launch();
+    const reset = engine.newGame();
+    const apply = engine.setOptions({ MultiPV: 2 });
+    await engine.quit();
+    assert.equal((await reset).applied, false);
+    assert.equal((await apply).applied, false);
+    await engine.launch();
+    assert.equal(sent(engine).at(-1), 'usinewgame');
   });
 });
 

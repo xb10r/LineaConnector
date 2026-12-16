@@ -22,6 +22,8 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'linea-connector-e2e-'));
   const mockPath = path.join(__dirname, 'mock-usi-engine.js');
   const batPath = path.join(tmp, 'engine.bat');
+  const tracePath = path.join(tmp, 'commands.log');
+  const trace = () => fs.readFileSync(tracePath, 'utf8').trim().split('\n');
   fs.writeFileSync(batPath, `@echo off\r\nnode "${mockPath}" slow-readyok %*\r\n`);
 
   // --- モックサーバー ---
@@ -88,6 +90,7 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
       LINEA_CONNECTOR_CONFIG_DIR: tmp,
       LINEA_CONNECTOR_HIDDEN: '1',
       LINEA_CONNECTOR_TEST: '1',
+      MOCK_USI_TRACE: tracePath,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -187,6 +190,23 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
     connSocket.emit('request_analysis', { sfen: POS_A, turn: 'w' });
     await waitEvent((e) => e.name === 'connector_analysis_update' && e.data.sfen === POS_A, 15000, 'second analysis');
     const before = countOf('connector_analysis_update', (e) => e.data.sfen === POS_A);
+    const rewind = trace().length;
+    connSocket.emit('reset_engine');
+    connSocket.emit('request_analysis', { sfen: POS_B, turn: 'b' });
+    await waitEvent(() => countOf('connector_analysis_update', e => e.data.sfen === POS_B) > 0, 5000, 'rewind');
+    assert.deepEqual(trace().slice(rewind), ['stop', 'gameover draw', 'setoption name ClearHash',
+      'isready', 'usinewgame', 'position sfen ' + POS_B, 'go infinite']);
+
+    // reset と設定の適用待ちに停止した場合、遅れて解析を再開しない。
+    const stopStart = trace().length;
+    connSocket.emit('reset_engine');
+    connSocket.emit('set_engine_option', { name: 'Threads', value: 3 });
+    connSocket.emit('stop_analysis', {});
+    await waitEvent((e) => e.name === 'connector_engine_settings' && e.data.Threads === 3, 5000, 'option applied');
+    await sleep(100);
+    assert.ok(!trace().slice(stopStart).includes('go infinite'));
+    connSocket.emit('request_analysis', { sfen: POS_A, turn: 'w' });
+    await waitEvent(() => countOf('connector_analysis_update', e => e.data.sfen === POS_A) > before, 5000, 'resume A');
     connSocket.emit('reset_engine');
     await waitEvent(
       () => countOf('connector_analysis_update', (e) => e.data.sfen === POS_A) > before + 2,
@@ -256,6 +276,13 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
     await sleep(120);
     assert.equal((await command('connector:analyze_stop', { jobId: 'matchPausedJob', reason: 'connector_match' })).ok, true);
     assert.equal((await command('connector:match_prepare', prepared)).ok, true);
+    const matchLaunch = trace().slice(trace().lastIndexOf('usi'));
+    assert.equal(matchLaunch.filter(l => l === 'isready').length, 1);
+    assert.equal(matchLaunch.filter(l => l === 'usinewgame').length, 1);
+    assert.ok(matchLaunch.includes('setoption name MultiPV value 1'));
+    assert.ok(matchLaunch.includes('setoption name Threads value 3'));
+    assert.ok(matchLaunch.includes('setoption name USI_Ponder value false'));
+    assert.ok(!matchLaunch.includes('setoption name MultiPV value 2'));
     const ready = await waitEvent((e) => e.name === 'connector:match_ready' && e.data?.sessionId === 'match1', 1000, 'match ready');
     assert.equal(ready.data.deviceId, conn.data.deviceId);
     for (const [name, data] of [['request_analysis', { sfen: STARTPOS, turn: 'b' }], ['stop_analysis', {}],

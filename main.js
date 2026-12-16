@@ -229,6 +229,7 @@ let socket = null;
 let engine = null;               // UsiEngine | null
 let engineStartPromise = null;
 let isAnalyzing = false;         // ブラウザ意図としての対話解析中フラグ
+let analysisGeneration = 0;      // 同一局面の再要求も含め、古い非同期処理の再開を防ぐ
 let lastSfen = null;
 let lastTurn = null;
 let currentConfig = null;
@@ -255,6 +256,7 @@ const matchSession = new MatchSession({
   emit: (event, data) => { if (socket?.connected) socket.emit(event, data); },
   status: () => sendStatus(buildStatus()),
   drain: async () => {
+    analysisGeneration++;
     isAnalyzing = false;
     lastSfen = null;
     lastTurn = null;
@@ -267,11 +269,11 @@ const matchSession = new MatchSession({
     await batchLoopPromise;
     await engine?.stopAndWait();
   },
-  prepare: async (uri) => {
+  prepare: async (uri, overrides) => {
     const entry = currentConfig?.engines?.[uri];
     if (!entry) throw new Error('登録したエンジンが見つかりません');
     const matchConfig = normalizeConfig({ ...currentConfig, defaultEngineUri: uri,
-      enginePath: entry.path, evalPath: entry.evalPath, engineOptions: { ...entry.options } });
+      enginePath: entry.path, evalPath: entry.evalPath, engineOptions: { ...entry.options, ...overrides } });
     if (engineStartPromise) await engineStartPromise;
     if (!await startEngine(matchConfig)) throw new Error('エンジンを起動できませんでした');
     return engine;
@@ -289,18 +291,15 @@ function rejectWhileMatching(ack) {
 
 // ★バッチ全解析中は MultiPV=1 を強制(v6.7.0〜)。バッチ結果は multipv1 しか使わないため、
 //   設定 MultiPV のまま探索すると同じ movetime で深さを損する。対話解析が割り込んだら
-//   設定値へ戻し、バッチ再開時にまた 1 へ。エンジンに実際に適用されている値をここで追跡する
-//   (エンジン起動時は config 値が適用される)。
-let engineAppliedMultiPV = null;
+//   設定値へ戻し、バッチ再開時にまた 1 へ。readyok 待ちの変更も含む予約値で比較する。
 
 async function ensureEngineMultiPV(target) {
   const t = Number(target);
   if (!engine || !engine.running || !Number.isFinite(t) || t < 1) return;
-  if (engineAppliedMultiPV === t) return;
+  if (Number(engine.engineOptions.MultiPV) === t) return;
   try {
     log(`[DIAG] MultiPV を ${t} へ切替 (バッチ/対話の使い分け)`);
     await engine.setOptions({ MultiPV: t });
-    engineAppliedMultiPV = t;
   } catch (e) {
     log(`MultiPV切替エラー: ${e.message}`);
   }
@@ -505,17 +504,14 @@ function hasEngineConfigChanged(prevConfig, nextConfig) {
 
 async function restartEngineWithConfig(config, reason) {
   const wasAnalyzing = isAnalyzing;
-  const resumeSfen = lastSfen;
-  const resumeTurn = lastTurn;
+  const generation = analysisGeneration;
   if (reason) log(reason);
   isAnalyzing = false;
   const started = await startEngine(config);
-  if (!matchSession.busy && started && engine && wasAnalyzing && resumeSfen) {
-    lastSfen = resumeSfen;
-    lastTurn = resumeTurn;
+  if (generation === analysisGeneration && !matchSession.busy && started && engine && wasAnalyzing && lastSfen) {
     isAnalyzing = true;
     log('解析を再開します');
-    engine.analyze(resumeSfen);
+    engine.analyze(lastSfen);
   }
   return started;
 }
@@ -607,17 +603,17 @@ function connectToServer(config) {
     if (socket !== connection || !connection.connected) return;
     log(`接続成功 (ID: ${socket.id})`);
     log(`[DIAG] エンジン状態: ${engine?.running ? 'running (PID: ' + engine.pid + ')' : 'stopped'}`);
-    log(`[DIAG] 現在の設定: Threads=${normalizedConfig.engineOptions?.Threads || '未設定'}, MultiPV=${normalizedConfig.engineOptions?.MultiPV || '未設定'}, Mode=${getEngineMode(normalizedConfig)}`);
+    log(`[DIAG] 現在の設定: Threads=${currentConfig.engineOptions?.Threads || '未設定'}, MultiPV=${currentConfig.engineOptions?.MultiPV || '未設定'}, Mode=${getEngineMode(currentConfig)}`);
     socket.emit('connector_ready', getConnectorIdentity());
     sendStatus(buildStatus(true));
-    if (isOnDemandEngineMode(normalizedConfig)) {
+    if (isOnDemandEngineMode(currentConfig)) {
       log('省メモリモード: 解析開始時にエンジンを起動します');
     } else {
-      startEngine(normalizedConfig);
+      startEngine(currentConfig);
     }
     // 定跡利用が有効なら事前に読み込んでおく(無効なら初回リクエスト時に遅延ロード)
-    if (normalizedConfig.useBook && normalizedConfig.bookPath) {
-      void ensureBook(normalizedConfig).then(() => emitEngineSettings());
+    if (currentConfig.useBook && currentConfig.bookPath) {
+      void ensureBook(currentConfig).then(() => emitEngineSettings());
     }
   });
 
@@ -627,13 +623,18 @@ function connectToServer(config) {
   });
 
   socket.on('disconnect', (reason) => {
+    analysisGeneration++;
+    isAnalyzing = false;
+    pendingInfoByMultipv.clear();
+    clearLiveInfo();
     void matchSession.disconnected().catch((error) => log(`対局終了処理: ${error.message}`));
     log(`[DIAG] 切断 (reason: ${reason}, engineRunning: ${!!engine?.running})`);
     // 再接続後はサーバーが残りから再バッチするのでローカルキューは破棄。
     // batchActive はループ自身に落とさせる（ここで消すと再接続時に二重ループになる）
     batchQueue = [];
-    if (engine && batchActive && !isAnalyzing) {
+    if (engine && !matchSession.busy) {
       engine.stop({ discardSearch: true });
+      scheduleEngineIdleShutdown();
     }
     sendStatus(buildStatus(false));
     if (reason === 'io server disconnect') {
@@ -704,21 +705,22 @@ function connectToServer(config) {
     markActivity();
     const { sfen, turn } = data || {};
     if (!sfen) return;
+    const generation = ++analysisGeneration;
+    const stale = () => generation !== analysisGeneration || matchSession.busy || socket !== connection || !connection.connected;
+    pendingInfoByMultipv.clear();
     lastSfen = sfen;
     lastTurn = turn;
     clearEngineIdleShutdown();
-    const requestSfen = sfen;
-    const requestTurn = turn;
 
     // ★定跡: 「定跡を利用」ON でヒットしたら、エンジンを回さず候補手を返す
     //   (ShogiHome の searchBook と同じ発想。手を進めて定跡を外れたら自動でエンジンへ)
     if (currentConfig?.useBook && currentConfig?.bookPath) {
       try {
         const b = await ensureBook(currentConfig);
-        if (matchSession.busy || lastSfen !== requestSfen || lastTurn !== requestTurn) return;
+        if (stale()) return;
         if (b) {
           const bookMoves = await b.searchMoves(sfen);
-          if (matchSession.busy || lastSfen !== requestSfen || lastTurn !== requestTurn) return;
+          if (stale()) return;
           if (bookMoves.length > 0) {
             // 対話解析セッションとしては扱わない(エンジンは止め、バッチには道を譲る)
             if (isAnalyzing) {
@@ -729,14 +731,15 @@ function connectToServer(config) {
             }
             // 定跡の連鎖でPVを延長(上位10候補のみ・最大10手)
             const extended = await b.extendPvMoves(sfen, bookMoves.slice(0, 10));
-            if (matchSession.busy || lastSfen !== requestSfen || lastTurn !== requestTurn) return;
-            emitBookMoves(requestSfen, requestTurn, extended);
+            if (stale()) return;
+            emitBookMoves(sfen, turn, extended);
             scheduleEngineIdleShutdown();
             return;
           }
         }
       } catch (e) {
         log(`定跡検索エラー: ${e.message}`);
+        if (stale()) return;
       }
     }
 
@@ -749,7 +752,10 @@ function connectToServer(config) {
         log('解析開始できません: エンジンが起動していません');
         return;
       }
-      if (matchSession.busy || lastSfen !== requestSfen || lastTurn !== requestTurn) return;
+      if (stale()) {
+        scheduleEngineIdleShutdown();
+        return;
+      }
     }
     isAnalyzing = true;
     log('解析開始...');
@@ -757,7 +763,7 @@ function connectToServer(config) {
     sendStatus(buildStatus());
     // バッチが MultiPV=1 に切り替えていた場合は設定値へ戻す(通常は no-op)
     await ensureEngineMultiPV(configuredMultiPV());
-    if (matchSession.busy || lastSfen !== requestSfen || lastTurn !== requestTurn) return;
+    if (stale() || !engine?.running || !isAnalyzing) return;
     // UsiEngine 内部で「予約+暗黙stop→bestmove後にposition/go」に直列化される。
     // バッチのmovetime探索中なら結果は破棄され、ループが再キューする。
     engine.analyze(sfen);
@@ -768,12 +774,11 @@ function connectToServer(config) {
     if (rejectWhileMatching(ack)) return;
     markActivity();
     log('解析停止');
+    analysisGeneration++;
+    pendingInfoByMultipv.clear();
+    if (isAnalyzing) engine?.stop({ discardSearch: true });
     isAnalyzing = false;
     clearLiveInfo();
-    if (engine) {
-      // discardSearch: バッチ探索が走っていた場合は結果を捨てさせる（ループが再キュー）
-      engine.stop({ discardSearch: true });
-    }
     sendStatus(buildStatus());
     scheduleEngineIdleShutdown();
     if (typeof ack === 'function') ack({ ok: true });
@@ -848,16 +853,23 @@ function connectToServer(config) {
     if (typeof _data === 'function') ack = _data;
     if (rejectWhileMatching(ack)) return;
     markActivity();
-    if (!engine || !engine.running) return;
+    if (!engine?.running) {
+      if (typeof ack === 'function') ack({ ok: true });
+      return;
+    }
     log('エンジンリセット');
     try {
-      const wasAnalyzing = isAnalyzing;
-      await engine.newGame();
-      if (!matchSession.busy && wasAnalyzing && lastSfen) {
-        engine.analyze(lastSfen);
-      }
+      pendingInfoByMultipv.clear();
+      clearLiveInfo();
+      const reset = engine.newGame();
+      // 先に予約する。readyok 待ちの間に来た新局面・停止が上書きできる。
+      if (isAnalyzing && lastSfen) engine.analyze(lastSfen);
+      const result = await reset;
+      if (!result.applied) throw new Error('リセット完了前にエンジンが終了しました');
+      if (typeof ack === 'function') ack({ ok: true });
     } catch (e) {
       log(`エンジンリセットエラー: ${e.message}`);
+      if (typeof ack === 'function') ack({ ok: false, error: e.message });
     }
   });
 
@@ -948,8 +960,9 @@ function connectToServer(config) {
 
     if (!activeConfig.engineOptions) activeConfig.engineOptions = {};
     activeConfig.engineOptions[name] = value;
-    currentConfig = activeConfig;
-    try { saveConfig(activeConfig); } catch (e) { log(`設定保存エラー: ${e.message}`); }
+    // 対局準備は登録簿を参照するため、ディスクとメモリの両方へ同期する。
+    currentConfig = normalizeConfig(activeConfig);
+    try { saveConfig(currentConfig); } catch (e) { log(`設定保存エラー: ${e.message}`); }
 
     if (!engine || !engine.running) {
       log('[DIAG] エンジン停止中のため、次回起動時にオプションを反映します');
@@ -960,14 +973,12 @@ function connectToServer(config) {
     }
 
     try {
-      const wasAnalyzing = isAnalyzing;
       // 探索中なら UsiEngine が stop→bestmove→setoption→isready を直列化する。
       // バッチ探索は破棄され再キューされる。
-      await engine.setOptions({ [name]: value });
-      if (name === 'MultiPV') engineAppliedMultiPV = Number(value) || engineAppliedMultiPV;
-      if (!matchSession.busy && wasAnalyzing && lastSfen) {
-        engine.analyze(lastSfen);
-      }
+      pendingInfoByMultipv.clear();
+      const applying = engine.setOptions({ [name]: value });
+      if (isAnalyzing && lastSfen) engine.analyze(lastSfen);
+      if (!(await applying).applied) throw new Error('適用完了前にエンジンが終了しました');
     } catch (e) {
       log(`オプション変更エラー: ${e.message}`);
     } finally {
@@ -981,6 +992,8 @@ function connectToServer(config) {
 }
 
 function disconnectFromServer() {
+  analysisGeneration++;
+  pendingInfoByMultipv.clear();
   void matchSession.disconnected().catch((error) => log(`対局終了処理: ${error.message}`));
   clearEngineIdleShutdown();
   batchQueue = [];
@@ -988,7 +1001,6 @@ function disconnectFromServer() {
   const e = engine;
   engine = null;
   clearLiveInfo();
-  engineAppliedMultiPV = null;
   if (e) e.quit();
   if (socket) {
     socket.disconnect();
@@ -1006,7 +1018,6 @@ function stopEngineProcess() {
   const e = engine;
   engine = null;
   clearLiveInfo();
-  engineAppliedMultiPV = null;
   if (!e) return Promise.resolve();
   clearEngineIdleShutdown();
   return e.quit();
@@ -1048,7 +1059,7 @@ async function startEngine(config) {
     //     multipv/scoreCP/scoreMate/lowerbound/upperbound/pv[]）。
     //     info(生文字列)は旧クライアント互換のため残す。サーバーは素通しする。
     e.onInfo = ({ sfen, raw, parsed }) => {
-      if (!isAnalyzing || matchSession.busy) return;
+      if (engine !== e || !isAnalyzing || matchSession.busy) return;
       if (sfen !== lastSfen) return;
       // ★状態パネルのライブ表示(multipv1のみ・スコア無しの nps 行も拾う)
       if (parsed.multipv === undefined || parsed.multipv === 1) noteLiveInfo(parsed);
@@ -1065,7 +1076,8 @@ async function startEngine(config) {
       const wasAnalyzing = isAnalyzing;
       isAnalyzing = false;
       clearLiveInfo();
-      engineAppliedMultiPV = null;
+      const generation = analysisGeneration;
+      pendingInfoByMultipv.clear();
       sendStatus(buildStatus(!!socket?.connected, false));
 
       if (matchSession.busy) {
@@ -1086,9 +1098,10 @@ async function startEngine(config) {
       engineRestartTimestamps.push(now);
       log(`⚠️ エンジンが異常終了しました。自動再起動します... (${engineRestartTimestamps.length}/${ENGINE_RESTART_LIMIT})`);
       setTimeout(async () => {
-        if (matchSession.busy || engine?.running || engineStartPromise) return;
+        if (!socket?.connected || matchSession.busy || engine?.running || engineStartPromise) return;
+        if (generation !== analysisGeneration && isOnDemandEngineMode(currentConfig)) return;
         const started = await startEngine(currentConfig);
-        if (started && engine && wasAnalyzing && lastSfen) {
+        if (generation === analysisGeneration && !matchSession.busy && started && engine && wasAnalyzing && lastSfen) {
           // 再起動後はハッシュが空の状態からの再解析になる（結果は新規探索として届く）
           isAnalyzing = true;
           engine.analyze(lastSfen);
@@ -1099,8 +1112,6 @@ async function startEngine(config) {
     try {
       const res = await e.launch();
       if (engine !== e) return false; // 起動待ちの間に破棄された
-      // 起動時は config の値がそのまま適用される(バッチのMultiPV=1切替の基準点)
-      engineAppliedMultiPV = Number(normalizedConfig.engineOptions?.MultiPV) || null;
       clearLiveInfo();
       log(`エンジン準備完了: ${res.id.name || path.basename(enginePath)}`);
       // 登録簿の使用中エントリへ USI id name/author を記録する(表示・将来のカタログ同期用)
@@ -1186,6 +1197,7 @@ function startBatchLoop() {
         // ★バッチは multipv1 の結果しか使わないので MultiPV=1 で探索する(深さ優先)。
         //   対話解析が割り込むと request_analysis 側で設定値へ戻る
         await ensureEngineMultiPV(1);
+        if (stoppedBatchJobs.has(item.jobId) || !socket?.connected) continue;
         if (matchSession.busy || isAnalyzing || !engine || !engine.running) {
           // setoption 待ちの間に割り込み/エンジン停止 → 再キューしてループ先頭の処理に任せる
           if (!matchSession.busy) batchQueue.unshift(item);
