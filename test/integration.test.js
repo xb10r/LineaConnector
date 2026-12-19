@@ -311,7 +311,45 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
     const beforeRestored = countOf('connector_analysis_update');
     connSocket.emit('request_analysis', { sfen: STARTPOS, turn: 'b' });
     await waitEvent(() => countOf('connector_analysis_update') > beforeRestored, 15000, 'analysis resumes after match');
-    await command('stop_analysis', {});
+
+    // --- 多重起動防止: 同じ設定ディレクトリで2つ目を起動しても接続・エンジンを増やさず即終了する ---
+    const dupProc = spawn(electronPath, [appDir], {
+      env: {
+        ...process.env,
+        LINEA_CONNECTOR_CONFIG_DIR: tmp,
+        LINEA_CONNECTOR_HIDDEN: '1',
+        LINEA_CONNECTOR_TEST: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const dupExitCode = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('duplicate instance exit timeout')), 15000);
+      dupProc.once('exit', (code) => { clearTimeout(timer); resolve(code); });
+    });
+    assert.equal(dupExitCode, 0, 'duplicate instance exits cleanly');
+    const waitMainLog = async (needle, timeoutMs = 5000) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        if (mainLog.includes(needle)) return;
+        await sleep(25);
+      }
+      throw new Error(`mainLog missing "${needle}"`);
+    };
+    await waitMainLog('多重起動を検知');
+    assert.equal(countOf('connected'), 1, 'duplicate instance never opened a second socket');
+
+    // --- 同一端末引き継ぎ通知(connector:superseded): エンジンを終了し再接続ループせず切断する ---
+    const activeSock = connSocket;
+    activeSock.emit('connector:superseded', { bySocketId: 'newer-socket' });
+    await waitMainLog('同じ端末の新しい接続に引き継がれたため');
+    const discStart = Date.now();
+    while (!activeSock.disconnected && Date.now() - discStart < 5000) {
+      await sleep(25);
+    }
+    assert.equal(activeSock.disconnected, true, 'superseded socket disconnected');
+    await sleep(400);
+    assert.equal(countOf('connected'), 1, 'superseded instance does not reconnect');
+    assert.equal(trace().at(-1), 'quit', 'superseded instance quits engine process');
   } catch (err) {
     err.message += `\n--- electron main log ---\n${mainLog.slice(-4000)}`;
     throw err;

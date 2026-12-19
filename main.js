@@ -662,6 +662,11 @@ function connectToServer(config) {
   });
 
   socket.on('latency_probe', (ack) => { if (typeof ack === 'function') ack(); });
+  socket.on('connector:superseded', () => {
+    if (socket !== connection) return;
+    log('同じ端末の新しい接続に引き継がれたため、この接続を終了します');
+    disconnectFromServer();
+  });
   socket.on('connector:match_prepare', async (data, ack) => {
     markActivity();
     let result;
@@ -1535,15 +1540,33 @@ function updateTrayTooltip(status) {
   try { tray.setToolTip(`Linea Connector — ${conn} · ${engineState}`); } catch (_) { /* ignore */ }
 }
 
-// --- アプリ起動 ---
-app.whenReady().then(() => {
-  CONFIG_PATH = getConfigPath();
-  migrateOldConfig();
-  setupIPC();
-  createWindow();
-  createTray();
-  setupAutoUpdater();
-});
+// --- アプリ起動・多重起動防止(v6.9.4〜) ---
+// テスト/診断用の設定ディレクトリ指定時は単一インスタンスロックもそのディレクトリ単位に分離する
+if (process.env.LINEA_CONNECTOR_CONFIG_DIR) {
+  app.setPath('userData', path.resolve(process.env.LINEA_CONNECTOR_CONFIG_DIR));
+}
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  isQuitting = true;
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    log('[DIAG] 多重起動を検知: 既存のウィンドウを前面に表示します');
+    if (!process.env.LINEA_CONNECTOR_HIDDEN) {
+      showMainWindow();
+    }
+  });
+
+  app.whenReady().then(() => {
+    CONFIG_PATH = getConfigPath();
+    migrateOldConfig();
+    setupIPC();
+    createWindow();
+    createTray();
+    setupAutoUpdater();
+  });
+}
 
 app.on('window-all-closed', () => {
   stopUpdateCheckSchedule();
