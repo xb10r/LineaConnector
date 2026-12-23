@@ -1167,6 +1167,8 @@ async function startEngine(config) {
 // この間に次バッチが届けば MultiPV=1 のまま探索を継続でき、余計な isready 往復も省ける。
 const BATCH_NEXT_WAIT_STEPS = 8;
 const BATCH_NEXT_WAIT_STEP_MS = 50;
+const BATCH_PV_LIMIT = 12;
+const BATCH_USI_MOVE_RE = /^(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\*[1-9][a-i])$/;
 
 function startBatchLoop() {
   if (batchActive || matchSession.busy) return;
@@ -1219,9 +1221,21 @@ function startBatchLoop() {
             if (lp) {
               if (lp.scoreMate !== undefined) payload.scoreMate = lp.scoreMate;
               else if (lp.scoreCP !== undefined) payload.scoreCp = lp.scoreCP;
+              if (Number.isSafeInteger(lp.depth) && lp.depth >= 0) payload.depth = lp.depth;
+              if (Number.isSafeInteger(lp.nodes) && lp.nodes >= 0) payload.nodes = lp.nodes;
             }
             if (res.bestmove && res.bestmove !== 'resign' && res.bestmove !== 'win') {
               payload.bestMove = res.bestmove;
+            }
+            if (lp && Array.isArray(lp.pv) && lp.pv.length > 0 && (!payload.bestMove || lp.pv[0] === payload.bestMove)) {
+              const pv = [];
+              for (const move of lp.pv) {
+                if (!BATCH_USI_MOVE_RE.test(move) || pv.length >= BATCH_PV_LIMIT) break;
+                pv.push(move);
+              }
+              if (pv.length > 0) payload.pv = pv;
+            } else if (payload.bestMove && BATCH_USI_MOVE_RE.test(payload.bestMove)) {
+              payload.pv = [payload.bestMove];
             }
             socket.emit('connector:analysis_result', payload);
             batchJobDone += 1;

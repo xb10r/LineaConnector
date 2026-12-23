@@ -143,6 +143,9 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
       assert.equal(r.jobId, 'job1');
       assert.equal(r.bestMove, '7g7f');
       assert.equal(r.scoreCp, 55);
+      assert.equal(r.depth, 20);
+      assert.equal(r.nodes, 12345);
+      assert.deepEqual(r.pv, ['7g7f', '3c3d']);
     }
 
     // オプション変更 → 設定同期が返る
