@@ -2,10 +2,10 @@
 // Linea Connector — バイナリ前例パック (.lpd / LINEA-PRECEDENT1) 読み書き
 //
 // 目的:
-//  - Floodgate 直近5年 R3000+ など数万局規模の前例集を単一ファイルに格納し、
+//  - Floodgate 直近5年 R3000+ など数十万局・数百万〜一千万局面規模の前例集を単一ファイルに格納し、
 //    Connector 常駐メモリ < 1 MB のまま O(log N) ディスク二分探索 (~1–3 ms) で照合する。
-//  - 各局面の指し手別勝敗集計は全出現局を正確に集計し、対局サンプルは最新 N 件 +
-//    Move16 全手順テーブルを保持して任意のヒット局を研究室へ即座に展開できる。
+//  - ビルド時は 64 分割 Map + フラット数値配列 + チャンク書き出しにより、V8 単一 Map 上限(2^24)や
+//    大量 Buffer 確保による OOM を起こさずに大規模パックを生成できる。
 
 const fs = require('fs');
 const {
@@ -13,7 +13,7 @@ const {
   packedSfenToBytes,
   comparePackedSfenBytes,
 } = require('./packed-sfen');
-const { fromYaneMove16 } = require('./book-ybb');
+const { fromYaneMove16, toYaneMove16 } = require('./book-ybb');
 
 const LPD_MAGIC = 'LINEA-PRECEDENT1';
 const LPD_VERSION = 1;
@@ -23,6 +23,7 @@ const MOVE_STAT_SIZE = 18;
 const HIT_RECORD_SIZE = 20;
 const GAME_INDEX_RECORD_SIZE = 12;
 const DEFAULT_MAX_HITS_PER_POS = 24;
+const SHARD_COUNT = 64;
 
 const WINNER_TO_CODE = { sente: 1, gote: 2, draw: 3 };
 const CODE_TO_WINNER = { 0: null, 1: 'sente', 2: 'gote', 3: 'draw' };
@@ -88,6 +89,18 @@ function encodeGameRecord(game) {
   return buf;
 }
 
+/** エンコード済み gameBuf から ply 手目以降の Move16 を最大 6 手取り出す */
+function readContMove16sFromGameBuf(gameBuf, ply) {
+  const moveCount = gameBuf.readUInt16LE(10);
+  const movesStart = gameBuf.length - moveCount * 2;
+  const avail = Math.max(0, Math.min(6, moveCount - ply));
+  const out = new Array(avail);
+  for (let k = 0; k < avail; k++) {
+    out[k] = gameBuf.readUInt16LE(movesStart + (ply + k) * 2);
+  }
+  return out;
+}
+
 function decodeGameRecord(buf, includeMoves = true) {
   if (buf.length < 20) throw new Error('Corrupted LPD game record');
   const playedAtSec = buf.readUInt32LE(0);
@@ -132,11 +145,19 @@ function decodeGameRecord(buf, includeMoves = true) {
   };
 }
 
+// フラット数値配列レイアウト:
+// entry.moves: [m16, games, sente, gote, draws, ...] (5 要素単位)
+// entry.hits:  [gameIndex, ply, playedAtSec, avgRateX2, ...] (4 要素単位・降順維持)
+const MOVE_STRIDE = 5;
+const HIT_STRIDE = 4;
+
 class LpdPackBuilder {
   constructor(opts = {}) {
     this.maxHitsPerPosition = opts.maxHitsPerPosition || DEFAULT_MAX_HITS_PER_POS;
+    this.maxIndexPly = Number.isFinite(opts.maxIndexPly) && opts.maxIndexPly > 0 ? opts.maxIndexPly : 0;
     this.games = []; // Buffer[]
-    this.positions = new Map(); // latin1(32B) -> { packedBytes, totalGames, moves: Map<move16, [g,s,w,d]>, hits: Array }
+    // V8 の単一 Map 上限 (2^24 = 16,777,216) を回避するため先頭バイト下位 6bit で 64 分割する
+    this.shards = Array.from({ length: SHARD_COUNT }, () => new Map());
   }
 
   get gameCount() {
@@ -144,7 +165,9 @@ class LpdPackBuilder {
   }
 
   get positionCount() {
-    return this.positions.size;
+    let sum = 0;
+    for (let s = 0; s < SHARD_COUNT; s++) sum += this.shards[s].size;
+    return sum;
   }
 
   /**
@@ -156,12 +179,10 @@ class LpdPackBuilder {
 
     const move16s = new Array(parsed.usiMoves.length);
     for (let i = 0; i < parsed.usiMoves.length; i++) {
-      // positions 側で既に計算済みの nextMove16 があれば再利用、なければ変換
       const pos = parsed.positions[i];
       if (pos && pos.branchId === null && pos.ply === i && pos.nextMove16) {
         move16s[i] = pos.nextMove16;
       } else {
-        const { toYaneMove16 } = require('./book-ybb');
         move16s[i] = toYaneMove16(parsed.usiMoves[i]);
       }
     }
@@ -182,110 +203,183 @@ class LpdPackBuilder {
     this.games.push(gameBuf);
 
     const playedAtSec = parsed.playedAtSec || 0;
-    const avgRate = ((parsed.senteRate || 0) + (parsed.goteRate || 0)) / 2;
+    const avgRateX2 = (parsed.senteRate || 0) + (parsed.goteRate || 0);
+    const winCode = parsed.winner === 'sente' ? 1 : parsed.winner === 'gote' ? 2 : 3;
     const seenPositionsInThisGame = new Set();
+    const maxPly = this.maxIndexPly;
 
     for (const pos of parsed.positions) {
-      if (pos.branchId !== null) continue; // パックは本譜のみ対象
-      const key = Buffer.from(pos.packedBytes).toString('latin1');
-      if (seenPositionsInThisGame.has(key)) continue; // 千日手反復で1局を重複計上しない
+      if (pos.branchId !== null) continue;
+      if (maxPly > 0 && pos.ply > maxPly) continue;
+      const pb = pos.packedBytes;
+      const key = Buffer.from(pb.buffer, pb.byteOffset, 32).toString('latin1');
+      if (seenPositionsInThisGame.has(key)) continue;
       seenPositionsInThisGame.add(key);
 
-      let entry = this.positions.get(key);
+      const shard = this.shards[pb[0] & 63];
+      let entry = shard.get(key);
       if (!entry) {
         entry = {
-          packedBytes: pos.packedBytes,
           totalGames: 0,
-          moves: new Map(),
+          moves: [],
           hits: [],
         };
-        this.positions.set(key, entry);
+        shard.set(key, entry);
       }
 
       entry.totalGames += 1;
       const m16 = pos.nextMove16 || 0;
       if (m16 !== 0) {
-        let stat = entry.moves.get(m16);
-        if (!stat) {
-          stat = [0, 0, 0, 0]; // games, sente, gote, draws
-          entry.moves.set(m16, stat);
+        const mvArr = entry.moves;
+        let foundOff = -1;
+        for (let off = 0; off < mvArr.length; off += MOVE_STRIDE) {
+          if (mvArr[off] === m16) {
+            foundOff = off;
+            break;
+          }
         }
-        stat[0] += 1;
-        if (parsed.winner === 'sente') stat[1] += 1;
-        else if (parsed.winner === 'gote') stat[2] += 1;
-        else stat[3] += 1;
+        if (foundOff < 0) {
+          foundOff = mvArr.length;
+          mvArr.push(m16, 0, 0, 0, 0);
+        }
+        mvArr[foundOff + 1] += 1;
+        mvArr[foundOff + 1 + winCode] += 1;
       }
 
-      const candidateHit = {
-        gameIndex,
-        ply: Math.min(65535, pos.ply || 0),
-        contMove16s: (pos.contMove16s || []).slice(0, 6),
-        playedAtSec,
-        avgRate,
-      };
-      this._insertTopHit(entry.hits, candidateHit);
+      this._insertTopHitFlat(entry.hits, gameIndex, Math.min(65535, pos.ply || 0), playedAtSec, avgRateX2);
     }
     return true;
   }
 
-  _insertTopHit(hits, item) {
-    const cap = this.maxHitsPerPosition;
-    if (hits.length >= cap) {
-      const worst = hits[hits.length - 1];
-      if (
-        item.playedAtSec < worst.playedAtSec ||
-        (item.playedAtSec === worst.playedAtSec && item.avgRate <= worst.avgRate)
-      ) {
+  _insertTopHitFlat(hits, gameIndex, ply, playedAtSec, avgRateX2) {
+    const capLen = this.maxHitsPerPosition * HIT_STRIDE;
+    const len = hits.length;
+    if (len >= capLen) {
+      const lastOff = len - HIT_STRIDE;
+      const worstSec = hits[lastOff + 2];
+      const worstRate = hits[lastOff + 3];
+      if (playedAtSec < worstSec || (playedAtSec === worstSec && avgRateX2 <= worstRate)) {
         return;
       }
     }
-    hits.push(item);
-    hits.sort((a, b) => b.playedAtSec - a.playedAtSec || b.avgRate - a.avgRate || a.gameIndex - b.gameIndex);
-    if (hits.length > cap) hits.length = cap;
+
+    // 挿入位置を探す (playedAtSec desc -> avgRateX2 desc -> gameIndex asc)
+    let ins = len;
+    for (let off = 0; off < len; off += HIT_STRIDE) {
+      const sec = hits[off + 2];
+      const rate = hits[off + 3];
+      const gIdx = hits[off];
+      if (
+        playedAtSec > sec ||
+        (playedAtSec === sec && (avgRateX2 > rate || (avgRateX2 === rate && gameIndex < gIdx)))
+      ) {
+        ins = off;
+        break;
+      }
+    }
+
+    if (len < capLen) {
+      hits.push(0, 0, 0, 0);
+    }
+    const newLen = hits.length;
+    for (let off = newLen - HIT_STRIDE; off > ins; off -= HIT_STRIDE) {
+      hits[off] = hits[off - HIT_STRIDE];
+      hits[off + 1] = hits[off - HIT_STRIDE + 1];
+      hits[off + 2] = hits[off - HIT_STRIDE + 2];
+      hits[off + 3] = hits[off - HIT_STRIDE + 3];
+    }
+    hits[ins] = gameIndex;
+    hits[ins + 1] = ply;
+    hits[ins + 2] = playedAtSec;
+    hits[ins + 3] = avgRateX2;
   }
 
-  _encodePositionPayload(entry) {
-    const moveEntries = Array.from(entry.moves.entries()).sort((a, b) => b[1][0] - a[1][0] || a[0] - b[0]);
-    const moveCount = Math.min(65535, moveEntries.length);
-    const hitCount = Math.min(65535, entry.hits.length);
-    const buf = Buffer.alloc(4 + moveCount * MOVE_STAT_SIZE + hitCount * HIT_RECORD_SIZE);
+  _payloadByteLength(entry) {
+    const moveCount = Math.min(65535, entry.moves.length / MOVE_STRIDE);
+    const hitCount = Math.min(65535, entry.hits.length / HIT_STRIDE);
+    return 4 + moveCount * MOVE_STAT_SIZE + hitCount * HIT_RECORD_SIZE;
+  }
 
-    buf.writeUInt16LE(moveCount, 0);
-    buf.writeUInt16LE(hitCount, 2);
+  _writePositionPayloadInto(entry, targetBuf, baseOff) {
+    const mvArr = entry.moves;
+    const moveCount = Math.min(65535, mvArr.length / MOVE_STRIDE);
+    const hitArr = entry.hits;
+    const hitCount = Math.min(65535, hitArr.length / HIT_STRIDE);
 
-    let off = 4;
+    // 指し手を採用局数降順・m16昇順に並べる (通常1〜数手なので軽量インデックスソート)
+    const order = new Array(moveCount);
+    for (let i = 0; i < moveCount; i++) order[i] = i;
+    if (moveCount > 1) {
+      order.sort((a, b) => {
+        const ga = mvArr[a * MOVE_STRIDE + 1];
+        const gb = mvArr[b * MOVE_STRIDE + 1];
+        return gb - ga || mvArr[a * MOVE_STRIDE] - mvArr[b * MOVE_STRIDE];
+      });
+    }
+
+    targetBuf.writeUInt16LE(moveCount, baseOff);
+    targetBuf.writeUInt16LE(hitCount, baseOff + 2);
+
+    let off = baseOff + 4;
     for (let i = 0; i < moveCount; i++) {
-      const [m16, stat] = moveEntries[i];
-      buf.writeUInt16LE(m16, off);
-      buf.writeUInt32LE(stat[0] >>> 0, off + 2);
-      buf.writeUInt32LE(stat[1] >>> 0, off + 6);
-      buf.writeUInt32LE(stat[2] >>> 0, off + 10);
-      buf.writeUInt32LE(stat[3] >>> 0, off + 14);
+      const mBase = order[i] * MOVE_STRIDE;
+      targetBuf.writeUInt16LE(mvArr[mBase], off);
+      targetBuf.writeUInt32LE(mvArr[mBase + 1] >>> 0, off + 2);
+      targetBuf.writeUInt32LE(mvArr[mBase + 2] >>> 0, off + 6);
+      targetBuf.writeUInt32LE(mvArr[mBase + 3] >>> 0, off + 10);
+      targetBuf.writeUInt32LE(mvArr[mBase + 4] >>> 0, off + 14);
       off += MOVE_STAT_SIZE;
     }
 
     for (let i = 0; i < hitCount; i++) {
-      const hit = entry.hits[i];
-      const cont = hit.contMove16s;
-      buf.writeUInt32LE(hit.gameIndex >>> 0, off);
-      buf.writeUInt16LE(hit.ply & 0xffff, off + 4);
-      buf.writeUInt16LE(Math.min(6, cont.length), off + 6);
+      const hBase = i * HIT_STRIDE;
+      const gameIndex = hitArr[hBase];
+      const ply = hitArr[hBase + 1];
+      const cont = readContMove16sFromGameBuf(this.games[gameIndex], ply);
+      targetBuf.writeUInt32LE(gameIndex >>> 0, off);
+      targetBuf.writeUInt16LE(ply & 0xffff, off + 4);
+      targetBuf.writeUInt16LE(cont.length, off + 6);
       for (let k = 0; k < 6; k++) {
-        buf.writeUInt16LE((cont[k] || 0) & 0xffff, off + 8 + k * 2);
+        targetBuf.writeUInt16LE((cont[k] || 0) & 0xffff, off + 8 + k * 2);
       }
       off += HIT_RECORD_SIZE;
     }
-    return buf;
+    return off - baseOff;
+  }
+
+  /**
+   * 各シャードをソートし、全体を PackedSfen 32B 辞書順でストリーム書き出しする。
+   * 注意: シャード番号 (byte0 & 63) は byte0 の上位2bitを跨ぐため、256 バケット (byte0 = 0..255) に
+   * 再分配してバケット単位にソートすることで全件単一配列を作らず厳密な全体辞書順を得る。
+   */
+  _buildSortedBuckets256() {
+    const buckets = Array.from({ length: 256 }, () => []);
+    for (let s = 0; s < SHARD_COUNT; s++) {
+      for (const [keyLatin1, entry] of this.shards[s].entries()) {
+        const b0 = keyLatin1.charCodeAt(0) & 0xff;
+        buckets[b0].push([keyLatin1, entry]);
+      }
+    }
+    for (let b = 0; b < 256; b++) {
+      buckets[b].sort((a, c) => (a[0] < c[0] ? -1 : a[0] > c[0] ? 1 : 0));
+    }
+    return buckets;
   }
 
   /**
    * ソート済みのバイナリ前例パック (.lpd) をファイルへ書き出す。
    */
   writeToFile(outPath, meta = {}) {
-    const sortedEntries = Array.from(this.positions.values()).sort((a, b) =>
-      comparePackedSfenBytes(a.packedBytes, b.packedBytes),
-    );
-    const positionCount = sortedEntries.length;
+    const buckets = this._buildSortedBuckets256();
+    let positionCount = 0;
+    let totalPayloadBytes = 0;
+    for (let b = 0; b < 256; b++) {
+      const list = buckets[b];
+      positionCount += list.length;
+      for (let i = 0; i < list.length; i++) {
+        totalPayloadBytes += this._payloadByteLength(list[i][1]);
+      }
+    }
     const gameCount = this.games.length;
 
     const fullMeta = {
@@ -294,6 +388,7 @@ class LpdPackBuilder {
       source: meta.source || 'floodgate',
       years: meta.years || [],
       minRating: meta.minRating || 3000,
+      ...(this.maxIndexPly > 0 ? { maxIndexPly: this.maxIndexPly } : {}),
       gameCount,
       positionCount,
       generatedAt: meta.generatedAt || new Date().toISOString(),
@@ -301,23 +396,15 @@ class LpdPackBuilder {
     const metaBuf = Buffer.from(JSON.stringify(fullMeta), 'utf8');
     const alignedMetaLen = align8(metaBuf.length);
 
-    const payloads = new Array(positionCount);
-    let totalPayloadBytes = 0;
-    for (let i = 0; i < positionCount; i++) {
-      const pBuf = this._encodePositionPayload(sortedEntries[i]);
-      payloads[i] = pBuf;
-      totalPayloadBytes += pBuf.length;
-    }
-
     let totalGameBytes = 0;
     for (let i = 0; i < gameCount; i++) {
       totalGameBytes += this.games[i].length;
     }
 
     const posIndexOffset = BigInt(HEADER_SIZE + alignedMetaLen);
-    const posPayloadOffset = posIndexOffset + BigInt(positionCount * POS_INDEX_RECORD_SIZE);
+    const posPayloadOffset = posIndexOffset + BigInt(positionCount) * BigInt(POS_INDEX_RECORD_SIZE);
     const gameIndexOffset = posPayloadOffset + BigInt(align8(totalPayloadBytes));
-    const gameDataOffset = gameIndexOffset + BigInt(gameCount * GAME_INDEX_RECORD_SIZE);
+    const gameDataOffset = gameIndexOffset + BigInt(gameCount) * BigInt(GAME_INDEX_RECORD_SIZE);
     const fileByteLength = gameDataOffset + BigInt(totalGameBytes);
 
     const header = Buffer.alloc(HEADER_SIZE);
@@ -339,53 +426,101 @@ class LpdPackBuilder {
       metaBuf.copy(paddedMeta, 0);
       fs.writeSync(fd, paddedMeta);
 
-      // Position Index
-      const indexChunk = Buffer.allocUnsafe(Math.min(Math.max(1, positionCount), 4096) * POS_INDEX_RECORD_SIZE);
+      // 1. Position Index (4096件単位チャンク書き出し)
+      const indexChunk = Buffer.allocUnsafe(4096 * POS_INDEX_RECORD_SIZE);
       let chunkCount = 0;
       let relPayloadOff = 0n;
-      for (let i = 0; i < positionCount; i++) {
-        const entry = sortedEntries[i];
-        const pLen = payloads[i].length;
-        const base = chunkCount * POS_INDEX_RECORD_SIZE;
-        Buffer.from(entry.packedBytes.buffer, entry.packedBytes.byteOffset, 32).copy(indexChunk, base);
-        indexChunk.writeBigUInt64LE(relPayloadOff, base + 32);
-        indexChunk.writeUInt32LE(pLen >>> 0, base + 40);
-        indexChunk.writeUInt32LE(entry.totalGames >>> 0, base + 44);
-        relPayloadOff += BigInt(pLen);
-        chunkCount++;
-        if (chunkCount === 4096) {
-          fs.writeSync(fd, indexChunk);
-          chunkCount = 0;
+      for (let b = 0; b < 256; b++) {
+        const list = buckets[b];
+        for (let i = 0; i < list.length; i++) {
+          const [keyLatin1, entry] = list[i];
+          const pLen = this._payloadByteLength(entry);
+          const base = chunkCount * POS_INDEX_RECORD_SIZE;
+          indexChunk.write(keyLatin1, base, 32, 'latin1');
+          indexChunk.writeBigUInt64LE(relPayloadOff, base + 32);
+          indexChunk.writeUInt32LE(pLen >>> 0, base + 40);
+          indexChunk.writeUInt32LE(entry.totalGames >>> 0, base + 44);
+          relPayloadOff += BigInt(pLen);
+          chunkCount++;
+          if (chunkCount === 4096) {
+            fs.writeSync(fd, indexChunk);
+            chunkCount = 0;
+          }
         }
       }
       if (chunkCount > 0) {
         fs.writeSync(fd, indexChunk.subarray(0, chunkCount * POS_INDEX_RECORD_SIZE));
       }
 
-      // Position Payloads
-      for (let i = 0; i < positionCount; i++) {
-        fs.writeSync(fd, payloads[i]);
+      // 2. Position Payloads (1 MiB 再利用バッファでストリーム書き出し)
+      const PAYLOAD_CHUNK_CAP = 1024 * 1024;
+      let payloadChunk = Buffer.allocUnsafe(PAYLOAD_CHUNK_CAP);
+      let payloadUsed = 0;
+      for (let b = 0; b < 256; b++) {
+        const list = buckets[b];
+        for (let i = 0; i < list.length; i++) {
+          const entry = list[i][1];
+          const pLen = this._payloadByteLength(entry);
+          if (pLen > payloadChunk.length) {
+            if (payloadUsed > 0) {
+              fs.writeSync(fd, payloadChunk.subarray(0, payloadUsed));
+              payloadUsed = 0;
+            }
+            payloadChunk = Buffer.allocUnsafe(pLen);
+          } else if (payloadUsed + pLen > payloadChunk.length) {
+            fs.writeSync(fd, payloadChunk.subarray(0, payloadUsed));
+            payloadUsed = 0;
+          }
+          payloadUsed += this._writePositionPayloadInto(entry, payloadChunk, payloadUsed);
+        }
+      }
+      if (payloadUsed > 0) {
+        fs.writeSync(fd, payloadChunk.subarray(0, payloadUsed));
       }
       const payloadPad = align8(totalPayloadBytes) - totalPayloadBytes;
       if (payloadPad > 0) fs.writeSync(fd, Buffer.alloc(payloadPad));
 
-      // Game Index
-      const gameIdxBuf = Buffer.allocUnsafe(Math.max(1, gameCount) * GAME_INDEX_RECORD_SIZE);
+      // 3. Game Index (4096件単位チャンク書き出し)
+      const gameIdxChunk = Buffer.allocUnsafe(4096 * GAME_INDEX_RECORD_SIZE);
+      let gChunkCount = 0;
       let relGameOff = 0n;
       for (let i = 0; i < gameCount; i++) {
         const gLen = this.games[i].length;
-        const base = i * GAME_INDEX_RECORD_SIZE;
-        gameIdxBuf.writeBigUInt64LE(relGameOff, base);
-        gameIdxBuf.writeUInt32LE(gLen >>> 0, base + 8);
+        const base = gChunkCount * GAME_INDEX_RECORD_SIZE;
+        gameIdxChunk.writeBigUInt64LE(relGameOff, base);
+        gameIdxChunk.writeUInt32LE(gLen >>> 0, base + 8);
         relGameOff += BigInt(gLen);
+        gChunkCount++;
+        if (gChunkCount === 4096) {
+          fs.writeSync(fd, gameIdxChunk);
+          gChunkCount = 0;
+        }
       }
-      if (gameCount > 0) {
-        fs.writeSync(fd, gameIdxBuf.subarray(0, gameCount * GAME_INDEX_RECORD_SIZE));
+      if (gChunkCount > 0) {
+        fs.writeSync(fd, gameIdxChunk.subarray(0, gChunkCount * GAME_INDEX_RECORD_SIZE));
       }
 
-      // Game Data
+      // 4. Game Data (1 MiB チャンクまとめ書き)
+      let gameWriteUsed = 0;
       for (let i = 0; i < gameCount; i++) {
-        fs.writeSync(fd, this.games[i]);
+        const gBuf = this.games[i];
+        if (gBuf.length >= PAYLOAD_CHUNK_CAP) {
+          if (gameWriteUsed > 0) {
+            fs.writeSync(fd, payloadChunk.subarray(0, gameWriteUsed));
+            gameWriteUsed = 0;
+          }
+          fs.writeSync(fd, gBuf);
+        } else {
+          if (gameWriteUsed + gBuf.length > payloadChunk.length) {
+            fs.writeSync(fd, payloadChunk.subarray(0, gameWriteUsed));
+            gameWriteUsed = 0;
+          }
+          gBuf.copy(payloadChunk, gameWriteUsed);
+          gameWriteUsed += gBuf.length;
+        }
+      }
+      if (gameWriteUsed > 0) {
+        fs.writeSync(fd, payloadChunk.subarray(0, gameWriteUsed));
       }
     } finally {
       fs.closeSync(fd);
