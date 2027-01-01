@@ -428,3 +428,123 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* mock engine may hold files briefly */ }
   }
 });
+
+test('E2E: 設定済み起動時のレンダラ前例パネル初期化（TDZ・未捕捉エラーなし、.lpd件数描画・再スキャン動作）', { timeout: 30000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'linea-connector-renderer-e2e-'));
+  const appDir = path.resolve(__dirname, '..');
+  const electronPath = require('electron');
+  const { LpdPackBuilder } = require('../precedent-format');
+  const { parseCsaText } = require('../kifu-reader');
+
+  fs.mkdirSync(path.join(tmp, 'precedents', 'packs'), { recursive: true });
+  fs.mkdirSync(path.join(tmp, 'precedents', 'user'), { recursive: true });
+
+  const csa = [
+    'V2',
+    'N+EngineA',
+    'N-EngineB',
+    "'black_rate:EngineA+trip:3600.0",
+    "'white_rate:EngineB+trip:3500.0",
+    '$EVENT:wdoor+floodgate-300-10F+A+B+20260415120000',
+    '$START_TIME:2026/04/15 12:00:00',
+    'PI',
+    '+',
+    '+7776FU',
+    'T1',
+    '-3334FU',
+    'T1',
+    '%TORYO',
+    "'summary:toryo:EngineA lose:EngineB win",
+  ].join('\n');
+  const builder = new LpdPackBuilder();
+  builder.addParsedGame(parseCsaText(csa, { source: 'floodgate', fileName: 'fg.csa' }));
+  builder.writeToFile(path.join(tmp, 'precedents', 'packs', 'floodgate-test.lpd'), {
+    id: 'fg-test',
+    name: 'Floodgate Test',
+    years: [2026],
+    minRating: 3000,
+  });
+
+  const batPath = path.join(tmp, 'noop-engine.bat');
+  fs.writeFileSync(batPath, '@echo off\r\nexit /b 0\r\n');
+  fs.writeFileSync(
+    path.join(tmp, 'config.json'),
+    JSON.stringify({
+      serverUrl: 'http://127.0.0.1:9',
+      apiKey: 'sk_live_' + '0'.repeat(48),
+      enginePath: batPath,
+      engineMode: 'onDemand',
+    }),
+  );
+
+  const probePath = path.join(tmp, 'probe.cjs');
+  fs.writeFileSync(
+    probePath,
+    [
+      "const { app, BrowserWindow } = require('electron');",
+      "const path = require('path');",
+      'const rendererErrors = [];',
+      "app.on('web-contents-created', (_e, wc) => {",
+      "  wc.on('console-message', (_ev, level, msg) => {",
+      '    if (level >= 3) rendererErrors.push(msg);',
+      '  });',
+      "  wc.on('preload-error', (_ev, _p, err) => rendererErrors.push(String(err)));",
+      '});',
+      `require(${JSON.stringify(path.join(appDir, 'main.js'))});`,
+      'app.whenReady().then(async () => {',
+      '  const start = Date.now();',
+      '  let state = null;',
+      '  while (Date.now() - start < 8000) {',
+      '    const win = BrowserWindow.getAllWindows()[0];',
+      '    if (win && !win.webContents.isLoading()) {',
+      '      state = await win.webContents.executeJavaScript(`({',
+      "        fg: document.querySelector('#prec-fg-status')?.textContent,",
+      "        user: document.querySelector('#prec-user-status')?.textContent,",
+      "        btnText: document.querySelector('#btn-prec-download-fg')?.textContent,",
+      "        version: document.querySelector('#version')?.textContent,",
+      '      })`);',
+      "      if (state && state.fg && state.fg !== '確認中...' && state.fg !== '読み込み中...') {",
+      "        await win.webContents.executeJavaScript(`document.querySelector('#btn-prec-rescan').click()`);",
+      '        await new Promise((r) => setTimeout(r, 200));',
+      "        state.fgAfterRescan = await win.webContents.executeJavaScript(`document.querySelector('#prec-fg-status')?.textContent`);",
+      '        break;',
+      '      }',
+      '    }',
+      '    await new Promise((r) => setTimeout(r, 100));',
+      '  }',
+      "  console.log('PROBE_RESULT:' + JSON.stringify({ rendererErrors, state }));",
+      '  process.exit(0);',
+      '});',
+    ].join('\n'),
+  );
+
+  try {
+    const proc = spawn(electronPath, [probePath], {
+      env: {
+        ...process.env,
+        LINEA_CONNECTOR_CONFIG_DIR: tmp,
+        LINEA_CONNECTOR_HIDDEN: '1',
+        LINEA_CONNECTOR_TEST: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    proc.stdout.on('data', (d) => { out += d.toString(); });
+    proc.stderr.on('data', (d) => { out += d.toString(); });
+    const code = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`renderer E2E timeout\n${out}`)), 20000);
+      proc.once('exit', (c) => { clearTimeout(timer); resolve(c); });
+    });
+    assert.equal(code, 0, `probe exited cleanly\n${out}`);
+    const match = out.match(/PROBE_RESULT:(\{.*\})/);
+    assert.ok(match, `missing PROBE_RESULT\n${out}`);
+    const parsed = JSON.parse(match[1]);
+    assert.deepEqual(parsed.rendererErrors, [], 'no console errors or TDZ ReferenceError in renderer');
+    assert.equal(parsed.state.fg, '1局 (2026–2026 / R3000+)');
+    assert.equal(parsed.state.fgAfterRescan, '1局 (2026–2026 / R3000+)');
+    assert.equal(parsed.state.btnText, '更新');
+  } finally {
+    await sleep(200);
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* ignore */ }
+  }
+});

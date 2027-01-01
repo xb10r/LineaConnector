@@ -35,6 +35,11 @@
   let bookSelectTouched = false;   // 同・定跡選択
   let lastStatus = null;
   const DEFAULT_ENGINE_OPTIONS = { Threads: autoThreads, USI_Hash: 1024, MultiPV: 3, FV_SCALE: 24 };
+  let precedentsHandlersBound = false;
+  const LOG_LIMIT = 300;
+  const logEntries = []; // { time, text, kind }
+  let verboseLog = false;
+  const KIND_CLASS = { conn: 'c-conn', eng: 'c-eng', ana: 'c-ana', warn: 'c-warn', diag: '', info: '' };
 
   // 設定があればメイン画面、なければウィザード
   if (config && config.apiKey && config.enginePath) {
@@ -618,8 +623,6 @@
   }
 
   // ========== 前例（局面照合）UI ==========
-  let precedentsHandlersBound = false;
-
   function fmtBytesMB(bytes) {
     if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -742,10 +745,6 @@
   });
 
   // ========== ログ（層別: 診断ログは「詳細ログ」トグルで表示） ==========
-  const LOG_LIMIT = 300;
-  const logEntries = []; // { time, text, kind }
-  let verboseLog = false;
-
   function classifyLog(text) {
     if (text.startsWith('[DIAG]')) return 'diag';
     if (/[⚠❌]|エラー|失敗|できません|見つかりません/.test(text)) return 'warn';
@@ -754,8 +753,6 @@
     if (/接続|切断|Linea Cloud|オンライン|トレイ|アップデート|ダウンロード/.test(text)) return 'conn';
     return 'info';
   }
-
-  const KIND_CLASS = { conn: 'c-conn', eng: 'c-eng', ana: 'c-ana', warn: 'c-warn', diag: '', info: '' };
 
   function renderLog() {
     const container = $('#log-container');

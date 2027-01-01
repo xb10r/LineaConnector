@@ -1,6 +1,6 @@
 {
   "name": "linea-connector",
-  "version": "7.2.0",
+  "version": "7.2.1",
   "description": "Local USI engine connector for Linea analysis",
   "author": "xb10r",
   "main": "main.js",
