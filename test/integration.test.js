@@ -106,6 +106,7 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
     assert.ok(conn.data.deviceName.length > 0);
     assert.match(conn.data.deviceId, /^[a-f0-9-]{36}$/);
     assert.equal(conn.data.capabilities.connectorMatchV1, true);
+    assert.equal(conn.data.capabilities.matchEngineRecovery, true);
     assert.equal(conn.data.capabilities.batchLoopV2, true);
     assert.equal(conn.data.protocolVersion, 1);
     await waitEvent((e) => e.name === 'connector_ready', 5000, 'connector_ready');
@@ -308,6 +309,30 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
     const finish = { ...prepared, epoch: 2, result: 'win' };
     assert.equal((await command('connector:match_finish', finish)).ok, true);
     assert.equal((await command('connector:match_finish', finish)).ok, true, 'finish ACK is repeatable');
+
+    // 実際の子プロセスを終了させ、サーバーからの再準備でのみ同じ対局を続行できることを確認する。
+    for (const ponder of [false, true]) {
+      const sessionId = ponder ? 'crashPonder' : 'crashSearch';
+      fs.writeFileSync(batPath, `@echo off\r\nnode "${mockPath}" crash-on-go %*\r\n`);
+      const start = { ...prepared, sessionId };
+      assert.equal((await command('connector:match_prepare', start)).ok, true);
+      const work = { ...search, sessionId, requestId: 'beforeCrash' };
+      if (ponder) connSocket.emit('connector:match_ponder', work);
+      else assert.equal((await command('connector:match_search', work)).ok, true);
+      const failure = await waitEvent(e => e.name === 'connector:match_error' && e.data.sessionId === sessionId, 5000, 'process exit');
+      assert.equal(failure.data.failure, 'process_exit');
+      assert.equal(failure.data.epoch, 1);
+      assert.equal(failure.data.ply, 2);
+      assert.equal(failure.data.requestId, ponder ? undefined : 'beforeCrash');
+      assert.equal((await command('connector:match_cancel', start)).ok, true);
+      fs.writeFileSync(batPath, `@echo off\r\nnode "${mockPath}" slow-readyok %*\r\n`);
+      assert.equal((await command('connector:match_prepare', { ...start, epoch: 3 })).ok, true);
+      assert.equal((await command('connector:match_search', { ...work, epoch: 3, requestId: 'afterCrash' })).ok, true);
+      await waitEvent(e => e.name === 'connector:match_result' && e.data.sessionId === sessionId && e.data.epoch === 3, 5000, 'fresh result');
+      assert.equal(countOf('connector:match_error', e => e.data.sessionId === sessionId), 1);
+      assert.equal(countOf('connector:match_result', e => e.data.sessionId === sessionId), 1);
+      assert.equal((await command('connector:match_finish', { ...start, epoch: 3, result: null })).ok, true);
+    }
     connSocket.emit('request_engine_settings');
     await sleep(150);
     assert.equal(events.filter((e) => e.name === 'connector_engine_settings').at(-1).data.MultiPV, 2);

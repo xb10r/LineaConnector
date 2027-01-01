@@ -117,7 +117,34 @@ test('disconnect and engine failure never continue or emit stale moves', async (
   await tick();
   assert.equal(f.events.length, 1);
   assert.equal(f.events[0].event, 'connector:match_error');
+  assert.equal(f.events[0].payload.failure, undefined, 'a generic error cannot request automatic recovery');
   assert.equal(f.session.session.ready, false);
+});
+
+test('a process exit during search or ponder reports one scoped failure and drops late results', async () => {
+  const f = fixture();
+  const pending = f.session.prepare(preparation);
+  f.session.engineFailed('launching', true);
+  await pending;
+  f.session.search(request);
+  f.resolve({ status: 'preempted' });
+  f.session.engineFailed('closed', true);
+  f.session.engineFailed('duplicate', true);
+  await tick();
+  assert.deepEqual(f.events, [{ event: 'connector:match_error', payload: {
+    sessionId: 'session1', epoch: 1, requestId: 'r1', ply: 0, positionHash: 'hash1', failure: 'process_exit', error: 'closed',
+  } }]);
+  await f.session.cancel(preparation);
+  f.session.engineFailed('cancelled', true);
+  await f.session.prepare({ ...preparation, epoch: 3 });
+  f.session.ponder({ ...request, epoch: 3, moves: ['7g7f', '3c3d'], ply: 2 });
+  f.session.engineFailed('ponder', true);
+  await tick();
+  assert.equal(f.events.length, 2);
+  assert.deepEqual(f.events[1].payload, { sessionId: 'session1', epoch: 3, ply: 2, failure: 'process_exit', error: 'ponder' });
+  await f.session.finish({ ...preparation, epoch: 3, result: null });
+  f.session.engineFailed('after finish', true);
+  assert.equal(f.events.length, 2);
 });
 
 test('invalid search protocol cannot reach the engine', async () => {

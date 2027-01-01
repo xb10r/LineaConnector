@@ -164,7 +164,7 @@ class UsiEngine {
 
     // コールバック(利用側が差し込む)
     this.onInfo = null;            // ({sfen, raw, parsed}) => void
-    this.onUnexpectedClose = null; // ({code, signal, reason}) => void
+    this.onUnexpectedClose = null; // ({code, signal, reason, processExit?}) => void
 
     this._launchResolve = null;
     this._launchReject = null;
@@ -819,7 +819,9 @@ class UsiEngine {
     for (const w of waiters) w();
 
     if (prevState !== STATE.QUITTING && prevState !== STATE.CLOSED) {
-      if (this.onUnexpectedClose) this.onUnexpectedClose({ code, signal, reason: reason || null });
+      // 実プロセスの close だけを識別。起動エラー・応答待ちタイムアウトとは区別する。
+      if (this.onUnexpectedClose) this.onUnexpectedClose({ code, signal, reason: reason || null,
+        processExit: reason === null && (Number.isInteger(code) || !!signal) });
     } else if (this._wedgeReason && this.onUnexpectedClose) {
       // wedge 起因の quit は「異常」として通知する(再起動判断のため)
       this.onUnexpectedClose({ code, signal, reason: this._wedgeReason });

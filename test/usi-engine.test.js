@@ -347,6 +347,7 @@ test('wedge: stop後にbestmoveが来ないエンジンは段階破棄され通�
   engine.stop();
   await waitFor(() => closed !== null, 10000, 'unexpected close');
   assert.match(closed.reason, /bestmove timeout/);
+  assert.notEqual(closed.processExit, true);
   assert.equal(engine.state, STATE.CLOSED);
 });
 
@@ -359,6 +360,7 @@ test('探索中クラッシュ: searchはpreemptedになり異常終了が通知
   assert.equal(res.status, 'preempted');
   await waitFor(() => closed !== null, 5000, 'close event');
   assert.equal(closed.code, 42);
+  assert.equal(closed.processExit, true);
   await engine.quit();
 });
 

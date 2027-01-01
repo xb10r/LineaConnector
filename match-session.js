@@ -249,15 +249,20 @@ class MatchSession {
     });
   }
 
-  engineFailed(error) {
-    if (!this.session) return;
+  engineFailed(error, processExit = false) {
     const session = this.session;
-    const data = session.request || { sessionId: session.sessionId, epoch: session.epoch };
+    // A failed launch has its own match_ready response. Cancels and finishes already own the engine.
+    if (!session?.ready || session.cancelled || session.finished) return;
+    const data = session.request ? envelope(session.request) : {
+      sessionId: session.sessionId, epoch: session.epoch, ply: session.ponder?.moves.length,
+    };
+    if (processExit === true && (session.request || session.ponder)) data.failure = 'process_exit';
+    // Invalidate before the interrupted search promise can report a second, generic error.
     session.ready = false;
     session.request = null;
     session.ponder = null;
     session.preparePromise = null;
-    this.hooks.emit('connector:match_error', { ...data, fingerprint: undefined, result: undefined, error });
+    this.hooks.emit('connector:match_error', { ...data, error });
     this.hooks.status();
   }
 }

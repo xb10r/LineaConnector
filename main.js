@@ -45,7 +45,7 @@ function sanitizeDeviceMeta(value, fallback, maxLength) {
 function getConnectorIdentity() {
   return {
     deviceId: currentConfig?.deviceId,
-    capabilities: { connectorMatchV1: true, batchLoopV2: true },
+    capabilities: { connectorMatchV1: true, matchEngineRecovery: true, batchLoopV2: true },
     protocolVersion: 1,
     deviceName: sanitizeDeviceMeta(os.hostname(), 'Windows PC', 64),
     platform: sanitizeDeviceMeta(`${os.type()} ${os.arch()}`, 'Windows', 32),
@@ -1074,7 +1074,7 @@ async function startEngine(config) {
       queueAnalysisUpdate(multipv, { info: raw, sfen: lastSfen, turn: lastTurn, v2: parsed });
     };
 
-    e.onUnexpectedClose = ({ code, signal, reason }) => {
+    e.onUnexpectedClose = ({ code, signal, reason, processExit }) => {
       if (engine !== e) return;
       engine = null;
       log(`エンジン終了 (code: ${code}${signal ? `, signal: ${signal}` : ''}${reason ? `, ${reason}` : ''})`);
@@ -1086,7 +1086,7 @@ async function startEngine(config) {
       sendStatus(buildStatus(!!socket?.connected, false));
 
       if (matchSession.busy) {
-        matchSession.engineFailed(reason || 'エンジンが異常終了しました');
+        matchSession.engineFailed(reason || 'エンジンが異常終了しました', processExit);
         return;
       }
 
