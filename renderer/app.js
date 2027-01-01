@@ -122,6 +122,7 @@
 
     populateSettings(cfg);
     setupMainHandlers(cfg);
+    void initPrecedentsUI();
     renderStatus(lastStatus || { connected: false, engineRunning: false });
 
     // 既存設定があれば自動接続
@@ -579,6 +580,8 @@
         defaultBookUri: effBookUri,
         bookPath: draftBooks[effBookUri]?.path || '',
         useBook: fresh.useBook === true, // 定跡の利用ON/OFFは研究室のセレクタが正(PCにトグルは無い)
+        precedentFolders: fresh.precedentFolders || activeConfig?.precedentFolders || [],
+        ...(fresh.floodgatePackUrl ? { floodgatePackUrl: fresh.floodgatePackUrl } : {}),
         engineMode: $('#cfg-engine-ondemand').checked ? ENGINE_MODE_ON_DEMAND : ENGINE_MODE_ALWAYS,
       };
       const result = await window.connector.saveConfig(updated);
@@ -614,6 +617,113 @@
     $('#btn-reconnect-hero').addEventListener('click', reconnect);
   }
 
+  // ========== 前例（局面照合）UI ==========
+  let precedentsHandlersBound = false;
+
+  function fmtBytesMB(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function renderPrecedentsStatus(st) {
+    if (!st) return;
+    const fgEl = $('#prec-fg-status');
+    const dlBtn = $('#btn-prec-download-fg');
+    const dlRow = $('#prec-dl-row');
+    const dlFill = $('#prec-dl-fill');
+    const dlText = $('#prec-dl-text');
+    const userEl = $('#prec-user-status');
+    const foldersWrap = $('#prec-extra-folders');
+
+    if (st.floodgateGames > 0) {
+      const pack = st.packs && st.packs[0];
+      const range = pack?.years?.length
+        ? `${pack.years[0]}–${pack.years[pack.years.length - 1]}`
+        : '';
+      const rateLabel = pack?.minRating ? `R${pack.minRating}+` : '';
+      const suffix = [range, rateLabel].filter(Boolean).join(' / ');
+      fgEl.textContent = `${st.floodgateGames.toLocaleString()}局${suffix ? ` (${suffix})` : ''}`;
+      dlBtn.textContent = '更新';
+    } else {
+      fgEl.textContent = st.scanning ? '読み込み中...' : '未導入';
+      dlBtn.textContent = 'Floodgate前例集を入手';
+    }
+    dlBtn.disabled = !!st.downloading || !!st.scanning;
+
+    if (st.downloading) {
+      dlRow.classList.remove('hidden');
+      const prog = st.downloadProgress || {};
+      const pct = prog.totalBytes > 0 ? Math.min(100, prog.percent || 0) : 0;
+      dlFill.style.width = `${pct}%`;
+      dlText.textContent = prog.totalBytes > 0
+        ? `${pct}% (${fmtBytesMB(prog.receivedBytes)} / ${fmtBytesMB(prog.totalBytes)})`
+        : `${fmtBytesMB(prog.receivedBytes)}`;
+    } else {
+      dlRow.classList.add('hidden');
+    }
+
+    userEl.textContent = st.scanning
+      ? `スキャン中... (対局 ${st.userGames}件 · 研究 ${st.userStudies}件)`
+      : `対局 ${st.userGames.toLocaleString()}件 · 研究 ${st.userStudies.toLocaleString()}件`;
+
+    $('#btn-prec-rescan').disabled = !!st.scanning;
+    $('#btn-prec-import').disabled = !!st.scanning;
+    $('#btn-prec-add-folder').disabled = !!st.scanning;
+
+    const extras = Array.isArray(st.extraFolders) ? st.extraFolders : [];
+    foldersWrap.innerHTML = '';
+    foldersWrap.classList.toggle('hidden', extras.length === 0);
+    for (const folder of extras) {
+      const item = document.createElement('div');
+      item.className = 'prec-folder-item';
+      const label = document.createElement('span');
+      label.textContent = folder;
+      label.title = folder;
+      const rmBtn = document.createElement('button');
+      rmBtn.className = 'w-btn sm';
+      rmBtn.textContent = '解除';
+      rmBtn.disabled = !!st.scanning;
+      rmBtn.addEventListener('click', async () => {
+        const res = await window.connector.removePrecedentFolder(folder);
+        if (res?.status) renderPrecedentsStatus(res.status);
+      });
+      item.append(label, rmBtn);
+      foldersWrap.appendChild(item);
+    }
+  }
+
+  async function initPrecedentsUI() {
+    if (!precedentsHandlersBound) {
+      precedentsHandlersBound = true;
+      window.connector.onPrecedentsStatus((st) => renderPrecedentsStatus(st));
+
+      $('#btn-prec-download-fg').addEventListener('click', async () => {
+        await window.connector.downloadFloodgatePack();
+      });
+      $('#btn-prec-cancel-dl').addEventListener('click', async () => {
+        await window.connector.cancelFloodgateDownload();
+      });
+      $('#btn-prec-import').addEventListener('click', async () => {
+        const res = await window.connector.importPrecedentFiles();
+        if (res?.status) renderPrecedentsStatus(res.status);
+      });
+      $('#btn-prec-add-folder').addEventListener('click', async () => {
+        const res = await window.connector.addPrecedentFolder();
+        if (res?.status) renderPrecedentsStatus(res.status);
+      });
+      $('#btn-prec-open-dir').addEventListener('click', async () => {
+        await window.connector.openPrecedentsFolder();
+      });
+      $('#btn-prec-rescan').addEventListener('click', async () => {
+        const st = await window.connector.rescanPrecedents();
+        if (st) renderPrecedentsStatus(st);
+      });
+    }
+
+    const initial = await window.connector.getPrecedentsStatus();
+    if (initial) renderPrecedentsStatus(initial);
+  }
+
   // ========== Status & Config Sync ==========
   window.connector.onStatusUpdate((status) => {
     renderStatus(status);
@@ -639,7 +749,7 @@
   function classifyLog(text) {
     if (text.startsWith('[DIAG]')) return 'diag';
     if (/[⚠❌]|エラー|失敗|できません|見つかりません/.test(text)) return 'warn';
-    if (/解析|バッチ|定跡/.test(text)) return 'ana';
+    if (/解析|バッチ|定跡|前例/.test(text)) return 'ana';
     if (/エンジン|評価関数|オプション|準備完了|MultiPV|Threads|Hash/.test(text)) return 'eng';
     if (/接続|切断|Linea Cloud|オンライン|トレイ|アップデート|ダウンロード/.test(text)) return 'conn';
     return 'info';

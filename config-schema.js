@@ -175,6 +175,18 @@ function normalizeConfig(config) {
     evalPath: String(config?.evalPath || ''),
     bookPath: String(config?.bookPath || ''),
     useBook: config?.useBook === true || config?.useBook === 'true',
+    precedentFolders: Array.isArray(config?.precedentFolders)
+      ? Array.from(
+          new Set(
+            config.precedentFolders
+              .map((p) => normalizePathForCompare(p).trim())
+              .filter(Boolean),
+          ),
+        )
+      : [],
+    ...(typeof config?.floodgatePackUrl === 'string' && config.floodgatePackUrl.trim()
+      ? { floodgatePackUrl: config.floodgatePackUrl.trim() }
+      : {}),
   };
 
   // --- エンジン登録簿（v2） ---

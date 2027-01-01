@@ -397,6 +397,69 @@ input[type="number"] { font-variant-numeric: tabular-nums; }
   border-top: 1px solid var(--line-soft);
 }
 
+/* ===== 前例（局面照合）パネル ===== */
+.prec-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.prec-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+.prec-label {
+  font-size: 11px;
+  color: var(--dim);
+  width: 108px;
+  flex-shrink: 0;
+}
+.prec-val {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.prec-folders {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.prec-folder-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--panel2);
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-size: 10.5px;
+  color: var(--dim);
+}
+.prec-folder-item > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.prec-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+
 /* ===== ボタン ===== */
 .w-btn {
   font-family: inherit;

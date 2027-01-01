@@ -1,5 +1,5 @@
 // Linea Connector — Electron Main Process
-const { app, BrowserWindow, ipcMain, dialog, safeStorage, Tray, Menu, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, safeStorage, Tray, Menu, nativeImage, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -8,6 +8,7 @@ const { autoUpdater } = require('electron-updater');
 const { UsiEngine } = require('./usi-engine');
 const { MatchSession } = require('./match-session');
 const { openBook } = require('./book');
+const { PrecedentsManager } = require('./precedents');
 
 const CURRENT_VERSION = `v${require('./package.json').version}`;
 // 設定の正規化・エンジン登録簿(v2)・レガシー移行は config-schema.js に集約
@@ -45,7 +46,12 @@ function sanitizeDeviceMeta(value, fallback, maxLength) {
 function getConnectorIdentity() {
   return {
     deviceId: currentConfig?.deviceId,
-    capabilities: { connectorMatchV1: true, matchEngineRecovery: true, batchLoopV2: true },
+    capabilities: {
+      connectorMatchV1: true,
+      matchEngineRecovery: true,
+      batchLoopV2: true,
+      precedentsV1: true,
+    },
     protocolVersion: 1,
     deviceName: sanitizeDeviceMeta(os.hostname(), 'Windows PC', 64),
     platform: sanitizeDeviceMeta(`${os.type()} ${os.arch()}`, 'Windows', 32),
@@ -86,6 +92,36 @@ function getConfigPath() {
 
 // app.whenReady() 後に初期化するため遅延
 let CONFIG_PATH;
+let precedentsManager = null;
+let lastSyncedPrecedentsKey = '';
+
+function sendPrecedentsStatus(status) {
+  const payload = status || (precedentsManager ? precedentsManager.getStatus() : null);
+  if (payload && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('precedents-status', payload);
+  }
+}
+
+function initPrecedentsManager() {
+  if (precedentsManager) return precedentsManager;
+  const baseDir = path.join(path.dirname(CONFIG_PATH), 'precedents');
+  precedentsManager = new PrecedentsManager({
+    baseDir,
+    isEngineBusy: () => isAnalyzing || batchActive || matchSession.busy,
+    log,
+    onStatusChange: (st) => {
+      sendPrecedentsStatus(st);
+      const syncKey = `${st.ready}:${st.scanning}:${st.downloading}:${st.revision}`;
+      if (syncKey !== lastSyncedPrecedentsKey) {
+        lastSyncedPrecedentsKey = syncKey;
+        emitEngineSettings();
+      }
+    },
+  });
+  const cfg = loadConfig() || {};
+  void precedentsManager.init(cfg);
+  return precedentsManager;
+}
 
 // 旧フォルダ → 新フォルダ (linea-connector) へ移行
 function migrateOldConfig() {
@@ -462,6 +498,7 @@ function emitEngineSettings() {
         books: catalogEntries(currentConfig.books),
       },
       ...bookStatusForSync(),
+      ...(precedentsManager ? { precedents: precedentsManager.getStatusForSync() } : {}),
     });
   }
 }
@@ -523,6 +560,9 @@ async function applyConfigUpdate(nextConfig, prevConfig) {
   // 定跡ファイルの変更はエンジンと独立に反映する(解除なら閉じる・変更なら開き直す)
   if (String(prevConfig?.bookPath || '') !== String(nextConfig.bookPath || '')) {
     void ensureBook(nextConfig).then(() => emitEngineSettings());
+  }
+  if (precedentsManager && precedentsManager.configure(nextConfig)) {
+    void precedentsManager.rescan();
   }
 
   if (!socket) {
@@ -662,6 +702,63 @@ function connectToServer(config) {
   });
 
   socket.on('latency_probe', (ack) => { if (typeof ack === 'function') ack(); });
+
+  // --- 前例（局面照合）RPC (v7.2.0〜) ---
+  socket.on('connector:precedents_search', async (data, ack) => {
+    if (typeof ack !== 'function') return;
+    markActivity();
+    if (!precedentsManager) {
+      ack({ ok: false, error: 'NOT_READY' });
+      return;
+    }
+    try {
+      if (!precedentsManager.ready && precedentsManager.scanPromise) {
+        await precedentsManager.scanPromise;
+      }
+      const res = await precedentsManager.searchPosition({
+        sfen: data?.sfen,
+        filter: data?.filter,
+        excludeRecordId: data?.excludeRecordId,
+      });
+      ack(res);
+    } catch (err) {
+      ack({ ok: false, error: err?.message || 'SEARCH_FAILED' });
+    }
+  });
+
+  socket.on('connector:precedents_load', async (data, ack) => {
+    if (typeof ack !== 'function') return;
+    markActivity();
+    if (!precedentsManager) {
+      ack({ ok: false, error: 'NOT_READY' });
+      return;
+    }
+    try {
+      if (!precedentsManager.ready && precedentsManager.scanPromise) {
+        await precedentsManager.scanPromise;
+      }
+      const res = await precedentsManager.loadHit({ hitKey: data?.hitKey });
+      ack(res);
+    } catch (err) {
+      ack({ ok: false, error: err?.message || 'LOAD_FAILED' });
+    }
+  });
+
+  socket.on('connector:precedents_rescan', async (_data, ack) => {
+    if (typeof _data === 'function') ack = _data;
+    markActivity();
+    if (!precedentsManager) {
+      if (typeof ack === 'function') ack({ ok: false, error: 'NOT_READY' });
+      return;
+    }
+    try {
+      await precedentsManager.rescan();
+      emitEngineSettings();
+      if (typeof ack === 'function') ack({ ok: true, status: precedentsManager.getStatusForSync() });
+    } catch (err) {
+      if (typeof ack === 'function') ack({ ok: false, error: err?.message || 'RESCAN_FAILED' });
+    }
+  });
   socket.on('connector:superseded', () => {
     if (socket !== connection) return;
     log('同じ端末の新しい接続に引き継がれたため、この接続を終了します');
@@ -1341,8 +1438,17 @@ function setupIPC() {
     if (!config || typeof config !== 'object' || typeof config.apiKey !== 'string' || typeof config.enginePath !== 'string') {
       return { ok: false };
     }
-    const prevConfig = currentConfig ? normalizeConfig(currentConfig) : null;
-    const nextConfig = normalizeConfig({ ...config, deviceId: prevConfig?.deviceId || config.deviceId });
+    const prevConfig = currentConfig ? normalizeConfig(currentConfig) : loadConfig();
+    const nextConfig = normalizeConfig({
+      ...config,
+      deviceId: prevConfig?.deviceId || config.deviceId,
+      precedentFolders: config.precedentFolders !== undefined
+        ? config.precedentFolders
+        : (prevConfig?.precedentFolders || []),
+      ...(config.floodgatePackUrl !== undefined
+        ? { floodgatePackUrl: config.floodgatePackUrl }
+        : (prevConfig?.floodgatePackUrl ? { floodgatePackUrl: prevConfig.floodgatePackUrl } : {})),
+    });
     saveConfig(nextConfig);
     const result = await applyConfigUpdate(nextConfig, prevConfig);
     return { ok: true, ...result };
@@ -1458,6 +1564,98 @@ function setupIPC() {
     if (matchSession.busy) { log('対局終了後にアップデートを適用できます'); return false; }
     disconnectFromServer();
     autoUpdater.quitAndInstall(true, true);
+  });
+
+  // --- 前例（局面照合） ---
+  ipcMain.handle('get-precedents-status', () => {
+    return precedentsManager ? precedentsManager.getStatus() : null;
+  });
+  ipcMain.handle('precedents-rescan', async () => {
+    markActivity();
+    if (!precedentsManager) return null;
+    await precedentsManager.rescan();
+    return precedentsManager.getStatus();
+  });
+  ipcMain.handle('precedents-open-folder', async () => {
+    markActivity();
+    if (!precedentsManager) return false;
+    precedentsManager.ensureDirectories();
+    const err = await shell.openPath(precedentsManager.userDir);
+    if (err) log(`⚠ フォルダを開けませんでした: ${err}`);
+    return !err;
+  });
+  ipcMain.handle('precedents-import-files', async () => {
+    markActivity();
+    if (!precedentsManager) return { ok: false };
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: '前例に追加する棋譜・ZIP・パックを選択',
+      defaultPath: dialogDefaultPath([precedentsManager.userDir]),
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: '棋譜・ZIP・前例パック', extensions: ['zip', 'kif', 'kifu', 'ki2', 'ki2u', 'csa', 'lpd', 'gz'] },
+        { name: 'すべてのファイル', extensions: ['*'] },
+      ],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return { ok: true, imported: 0, status: precedentsManager.getStatus() };
+    }
+    lastDialogDir = path.dirname(result.filePaths[0]);
+    return precedentsManager.importFiles(result.filePaths);
+  });
+  ipcMain.handle('precedents-add-folder', async () => {
+    markActivity();
+    if (!precedentsManager) return { ok: false };
+    const cfg = currentConfig || loadConfig() || {};
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: '前例として参照する棋譜フォルダを選択',
+      defaultPath: dialogDefaultPath([...(cfg.precedentFolders || []), precedentsManager.userDir]),
+      properties: ['openDirectory'],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return { ok: true, added: false, status: precedentsManager.getStatus() };
+    }
+    const chosen = result.filePaths[0].replace(/\\/g, '/');
+    lastDialogDir = result.filePaths[0];
+    const nextCfg = normalizeConfig({
+      ...cfg,
+      precedentFolders: [...(cfg.precedentFolders || []), chosen],
+    });
+    saveConfig(nextCfg);
+    if (currentConfig) currentConfig = nextCfg;
+    sendConfigUpdated();
+    precedentsManager.configure(nextCfg);
+    await precedentsManager.rescan();
+    log(`前例参照フォルダを追加しました: ${chosen}`);
+    return { ok: true, added: true, folder: chosen, status: precedentsManager.getStatus() };
+  });
+  ipcMain.handle('precedents-remove-folder', async (_, folderPath) => {
+    markActivity();
+    if (!precedentsManager) return { ok: false };
+    const target = normalizePathForCompare(folderPath).trim();
+    const cfg = currentConfig || loadConfig() || {};
+    const nextCfg = normalizeConfig({
+      ...cfg,
+      precedentFolders: (cfg.precedentFolders || []).filter(
+        (p) => normalizePathForCompare(p).toLowerCase() !== target.toLowerCase(),
+      ),
+    });
+    saveConfig(nextCfg);
+    if (currentConfig) currentConfig = nextCfg;
+    sendConfigUpdated();
+    precedentsManager.configure(nextCfg);
+    await precedentsManager.rescan();
+    log(`前例参照フォルダを解除しました: ${target}`);
+    return { ok: true, status: precedentsManager.getStatus() };
+  });
+  ipcMain.handle('precedents-download-floodgate', async () => {
+    markActivity();
+    if (!precedentsManager) return { ok: false, error: 'NOT_READY' };
+    return precedentsManager.downloadFloodgatePack();
+  });
+  ipcMain.handle('precedents-cancel-download', () => {
+    markActivity();
+    if (precedentsManager) precedentsManager.cancelDownload();
+    return { ok: true };
   });
 }
 
@@ -1575,6 +1773,7 @@ if (!gotSingleInstanceLock) {
   app.whenReady().then(() => {
     CONFIG_PATH = getConfigPath();
     migrateOldConfig();
+    initPrecedentsManager();
     setupIPC();
     createWindow();
     createTray();
@@ -1585,6 +1784,7 @@ if (!gotSingleInstanceLock) {
 app.on('window-all-closed', () => {
   stopUpdateCheckSchedule();
   disconnectFromServer();
+  if (precedentsManager) void precedentsManager.close();
   app.quit();
 });
 
@@ -1592,6 +1792,7 @@ app.on('before-quit', () => {
   // autoUpdater.quitAndInstall やトレイの「終了」経由でも close ガードを通過させる
   isQuitting = true;
   stopUpdateCheckSchedule();
+  if (precedentsManager) void precedentsManager.close();
 });
 
 // --- 自動アップデート ---

@@ -170,6 +170,34 @@
         </div>
       </section>
 
+      <!-- 前例（局面照合） -->
+      <section class="panel" id="precedents-panel" aria-label="前例（局面照合）">
+        <h3>前例（局面照合）</h3>
+        <div class="prec-summary">
+          <div class="prec-line">
+            <span class="prec-label">Floodgate前例集</span>
+            <span class="prec-val" id="prec-fg-status">確認中...</span>
+            <button id="btn-prec-download-fg" class="w-btn sm">Floodgate前例集を入手</button>
+          </div>
+          <div id="prec-dl-row" class="prog-row hidden">
+            <div class="prog"><i id="prec-dl-fill" style="width:0%"></i></div>
+            <span class="prog-txt" id="prec-dl-text">0%</span>
+            <button id="btn-prec-cancel-dl" class="w-btn sm">中止</button>
+          </div>
+          <div class="prec-line">
+            <span class="prec-label">自分の棋譜・研究</span>
+            <span class="prec-val" id="prec-user-status">対局 0件 · 研究 0件</span>
+          </div>
+        </div>
+        <div id="prec-extra-folders" class="prec-folders hidden"></div>
+        <div class="prec-actions">
+          <button id="btn-prec-import" class="w-btn sm" title="マイページで一括DLしたZIPや手元の棋譜ファイル(.kif/.csa/.lpd)を取り込みます">棋譜 / ZIP を追加</button>
+          <button id="btn-prec-add-folder" class="w-btn sm" title="別の場所にある棋譜フォルダをコピーせずそのまま参照します">参照フォルダ追加</button>
+          <button id="btn-prec-open-dir" class="w-btn sm" title="Connectorの前例フォルダをエクスプローラーで開きます">フォルダを開く</button>
+          <button id="btn-prec-rescan" class="w-btn sm" title="前例フォルダとパックを再読み込みします">再スキャン</button>
+        </div>
+      </section>
+
       <!-- ログ -->
       <section class="panel log-panel">
         <div class="feed-head">

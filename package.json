@@ -1,15 +1,15 @@
 {
   "name": "linea-connector",
-  "version": "7.1.0",
+  "version": "7.2.0",
   "description": "Local USI engine connector for Linea analysis",
   "author": "xb10r",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
     "build": "electron-builder --config electron-builder.config.cjs --win",
-    "test": "node --test test/config-schema.test.js test/usi-engine.test.js test/match-session.test.js test/book.test.js test/book-ybb.test.js",
+    "test": "node --test test/config-schema.test.js test/usi-engine.test.js test/match-session.test.js test/book.test.js test/book-ybb.test.js test/precedents.test.js",
     "test:e2e": "node --test test/integration.test.js",
-    "test:all": "node --test test/config-schema.test.js test/usi-engine.test.js test/match-session.test.js test/book.test.js test/book-ybb.test.js test/integration.test.js"
+    "test:all": "node --test test/config-schema.test.js test/usi-engine.test.js test/match-session.test.js test/book.test.js test/book-ybb.test.js test/precedents.test.js test/integration.test.js"
   },
   "dependencies": {
     "electron-updater": "^6.1.0",

@@ -30,6 +30,16 @@ contextBridge.exposeInMainWorld('connector', {
   downloadUpdate: () => ipcRenderer.invoke('download-update'),
   installUpdate: () => ipcRenderer.invoke('install-update'),
 
+  // 前例（局面照合）
+  getPrecedentsStatus: () => ipcRenderer.invoke('get-precedents-status'),
+  rescanPrecedents: () => ipcRenderer.invoke('precedents-rescan'),
+  openPrecedentsFolder: () => ipcRenderer.invoke('precedents-open-folder'),
+  importPrecedentFiles: () => ipcRenderer.invoke('precedents-import-files'),
+  addPrecedentFolder: () => ipcRenderer.invoke('precedents-add-folder'),
+  removePrecedentFolder: (folderPath) => ipcRenderer.invoke('precedents-remove-folder', folderPath),
+  downloadFloodgatePack: () => ipcRenderer.invoke('precedents-download-floodgate'),
+  cancelFloodgateDownload: () => ipcRenderer.invoke('precedents-cancel-download'),
+
   // イベント受信（重複登録防止）
   onStatusUpdate: (callback) => {
     ipcRenderer.removeAllListeners('status-update');
@@ -55,5 +65,9 @@ contextBridge.exposeInMainWorld('connector', {
   onUpdateDownloaded: (callback) => {
     ipcRenderer.removeAllListeners('update-downloaded');
     ipcRenderer.on('update-downloaded', (_, info) => callback(info));
+  },
+  onPrecedentsStatus: (callback) => {
+    ipcRenderer.removeAllListeners('precedents-status');
+    ipcRenderer.on('precedents-status', (_, status) => callback(status));
   },
 });

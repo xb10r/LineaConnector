@@ -108,6 +108,7 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
     assert.equal(conn.data.capabilities.connectorMatchV1, true);
     assert.equal(conn.data.capabilities.matchEngineRecovery, true);
     assert.equal(conn.data.capabilities.batchLoopV2, true);
+    assert.equal(conn.data.capabilities.precedentsV1, true);
     assert.equal(conn.data.protocolVersion, 1);
     await waitEvent((e) => e.name === 'connector_ready', 5000, 'connector_ready');
 
@@ -269,6 +270,44 @@ test('E2E: request_analysis / batch / set_engine_option / reset_engine の全経
     const probe = await new Promise((resolve, reject) => connSocket.timeout(1000).emit('latency_probe',
       (error) => error ? reject(error) : resolve(true)));
     assert.equal(probe, true);
+
+    // --- 前例（局面照合）RPC フロー (v7.2.0〜) ---
+    const userPrecDir = path.join(tmp, 'precedents', 'user');
+    fs.mkdirSync(userPrecDir, { recursive: true });
+    fs.writeFileSync(path.join(userPrecDir, 'e2e_study.kif'), [
+      '# Linea-Record: library:e2e_study_1',
+      '手合割：平手',
+      '表題：E2E前例テスト研究',
+      '   1 ７六歩(77)',
+      '   2 ８四歩(83)',
+    ].join('\n'));
+    fs.writeFileSync(path.join(userPrecDir, 'e2e_game.kif'), [
+      '# Linea-Record: history:e2e_game_1',
+      '手合割：平手',
+      '先手：先手E2E',
+      '後手：後手E2E',
+      '   1 ７六歩(77)',
+      '   2 ３四歩(33)',
+      '   3 投了',
+      'まで2手で先手の勝ち',
+    ].join('\n'));
+    const rescanAck = await command('connector:precedents_rescan', {});
+    assert.equal(rescanAck.ok, true);
+    assert.equal(rescanAck.status.userGames, 1);
+    assert.equal(rescanAck.status.userStudies, 1);
+
+    const precSearch = await command('connector:precedents_search', {
+      sfen: POS_A,
+      filter: 'all',
+      excludeRecordId: 'e2e_study_1',
+    });
+    assert.equal(precSearch.ok, true);
+    assert.equal(precSearch.totals.myGames, 1);
+    assert.equal(precSearch.totals.myStudies, 0, 'excludeRecordId で開いている研究自身が除外される');
+    assert.equal(precSearch.hits.length, 1);
+    const precLoad = await command('connector:precedents_load', { hitKey: precSearch.hits[0].hitKey });
+    assert.equal(precLoad.ok, true);
+    assert.equal(precLoad.recordId, 'e2e_game_1');
     connSocket.emit('request_engine_settings');
     await sleep(150);
     const settings = events.filter((e) => e.name === 'connector_engine_settings').at(-1).data;
